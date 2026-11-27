@@ -159,7 +159,8 @@ Klipper does not start while they remain. With the printer idle:
    the end of `printer.cfg` (`#*# [accel_homing]`), delete these options:
    `gentle_homing`, `min_home_dist`, `x_min_home_dist`, `y_min_home_dist`,
    `x_back_off_dist`, `y_back_off_dist`, `notch_frequency`, `notch_q`,
-   `x_notch_frequency`, `x_notch_q`, `y_notch_frequency`, `y_notch_q`.
+   `x_notch_frequency`, `x_notch_q`, `y_notch_frequency`, `y_notch_q`,
+   `cruise_threshold`, `x_cruise_threshold`, `y_cruise_threshold`.
    Keep `back_off_dist` at 20 mm or less.
 2. In the SAVE_CONFIG block, delete every `#*# [accel_homing_model NAME]`
    section that contains `#*# version = 2` (a model saved with a notch filter).
