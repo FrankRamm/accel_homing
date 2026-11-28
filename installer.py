@@ -783,8 +783,14 @@ def make_plan(source, selected, args):
         for name in graph.sections:
             if re.match(r"^tmc\w+ stepper_" + axis + r"\d*$", name):
                 driver = graph.one(name)
-                for key in ("diag_pin", "diag0_pin", "diag1_pin", "home_current"):
+                for key in ("diag_pin", "diag0_pin", "diag1_pin"):
                     driver.disable(key)
+                if driver.get("home_current") is None and any(
+                        re.match(r"^\s*[#;]\s*home_current\s*[:=]", driver.document.lines[index])
+                        for index in range(driver.start + 1, driver.end)):
+                    messages.append("[%s] has a commented-out home_current; installers before this version "
+                                    "commented it out. %s homes at run_current until you restore that line "
+                                    "by hand." % (driver.name, axis.upper()))
     # Options added to a document's last section share its end index; new
     # sections must follow them or the options would land under the new header.
     for document, text in appended:

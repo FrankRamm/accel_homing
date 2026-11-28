@@ -375,6 +375,10 @@ class HostFixture(unittest.TestCase):
         self.assertIn("endstop_pin: accel_homing:y", axes)
         self.assertIn("homing_retract_dist: 0", axes)
         self.assertIn("# diag_pin: ^PB0", axes)
+        self.assertIn("# diag0_pin: PB1", axes)
+        self.assertIn("\nhome_current: 0.6\n", axes)
+        self.assertNotIn("# home_current", axes)
+        self.assertFalse(any("home_current" in message for message in messages))
         self.assertIn("driver_SGTHRS: 50", axes)
         self.assertIn("[tmc2209 stepper_z]\ndiag_pin: PB2", axes)
         self.assertIn("homing_speed: 150", axes)
@@ -385,6 +389,24 @@ class HostFixture(unittest.TestCase):
         created = changes[self.config.parent / installer.MANAGED]["data"].decode()
         self.assertIn("#x_threshold: 8.0\n#y_threshold: 8.0", created)
         self.assertNotRegex(created, r"(?m)^x_threshold:")
+
+    def test_home_current_commented_by_an_earlier_install_is_reported_not_restored(self):
+        self.axes.write_text(AXES.replace("home_current: 0.6", "# home_current: 0.6")
+                             .replace("diag0_pin: PB1", "diag0_pin: PB1\n;home_current = 0.8")
+                             .replace("diag_pin: PB2", "diag_pin: PB2\n# home_current: 0.4"))
+        changes, messages, _ = self.plan()
+        axes = changes[self.axes]["data"].decode()
+        self.assertIn("\n# home_current: 0.6\n", axes)
+        self.assertIn("\n;home_current = 0.8\n", axes)
+        notes = [message for message in messages if "home_current" in message]
+        self.assertEqual(notes, [
+            "[tmc2209 stepper_x] has a commented-out home_current; installers before this version "
+            "commented it out. X homes at run_current until you restore that line by hand.",
+            "[tmc5160 stepper_y] has a commented-out home_current; installers before this version "
+            "commented it out. Y homes at run_current until you restore that line by hand."])
+        self.axes.write_text(AXES.replace("home_current: 0.6", "home_current: 0.6\n# home_current: 0.5"))
+        _, messages, _ = self.plan()
+        self.assertFalse(any("home_current" in message for message in messages))
 
     def test_split_sensor_headers_select_exact_name_without_editing_sensor_options(self):
         fragment = self.config.parent / "sensor-options.cfg"
@@ -2158,6 +2180,8 @@ class UninstallFixture(unittest.TestCase):
         self.assertEqual(len(plan["manual_config"]), 2)
         self.assertIn("homing_speed: 73", self.axes.read_text())
         self.assertIn("homing_retract_dist: 0", self.axes.read_text())
+        self.assertIn("# diag_pin: ^PB0", self.axes.read_text())
+        self.assertIn("\nhome_current: 0.6\n", self.axes.read_text())
         self.assertIn("# accel_homing previous: endstop_pin: NEVER_RESTORE", self.axes.read_text())
         graph = installer.ConfigGraph(self.config)
         self.assertIsNone(graph.one("stepper_x").get("endstop_pin"))

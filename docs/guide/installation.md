@@ -228,8 +228,13 @@ one plugin section/include when needed, and sets the requested X/Y endstop pins
 to `accel_homing:x` and `accel_homing:y` with `homing_retract_dist: 0`. Historical
 Beacon sections retain their aliases. Only the selected axes are changed.
 
-Associated X/Y TMC `diag_pin`, `diag0_pin`, `diag1_pin`, `home_current` and rail
+Associated X/Y TMC `diag_pin`, `diag0_pin`, `diag1_pin` and rail
 `homing_accel`/`min_home_dist` settings are commented with their former values.
+A TMC `home_current` (Kalico) is kept, so X/Y still home at that current.
+Installers before this version commented it out, which made the motors home at
+`run_current` and push harder into the stop. Installation does not restore it:
+it prints a note for each X/Y TMC section that has a commented-out
+`home_current` and no active one. Uncomment the line by hand to restore it.
 A positive stepper-section `min_home_dist` value is copied into the plugin
 section as `<axis>_min_home_dist`: the existing `[accel_homing]` or
 `[beacon_accel_homing]` section wherever it is, or the new section in
@@ -486,9 +491,9 @@ those processes restart.
 Charts, old backups, source checkouts and the `.plot-deps/` cache remain on disk.
 So do the base `[update_manager]` section, the plugin's `klippy/extras/...`
 lines in the Klipper checkout's `.git/info/exclude`, `homing_retract_dist: 0`
-on the converted rails, the commented TMC (`# diag_pin: ...`,
-`# home_current: ...`) and rail (`# homing_accel: ...`, `# min_home_dist: ...`)
-lines, and `accel_homing.cfg` with any of your own content. No new backup or
+on the converted rails, the commented TMC (`# diag_pin: ...`, and
+`# home_current: ...` from installers before this version) and rail
+(`# homing_accel: ...`, `# min_home_dist: ...`) lines, and `accel_homing.cfg` with any of your own content. No new backup or
 undo command is created. Only remove the source after uninstall
 succeeds, the configuration is ready, services have restarted and no remaining
 links or updater entries reference that checkout. Do not delete the checkout
