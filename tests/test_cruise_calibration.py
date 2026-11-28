@@ -225,6 +225,25 @@ class CruiseCalibrationTests(unittest.TestCase):
         self.assertTrue(any("The early home was reversed by its recorded commanded travel and X is left unhomed"
                             in line for line in rig.output))
 
+    def test_early_check_before_the_cruise_start_is_reported_as_a_start_up_trigger(self):
+        rig = cruise_rig({"travel_mm": 1.069, "cruise_threshold_active": False})
+        moves = []
+        rig.on_home = lambda axis: (rig.seen.append(rig.workflow.cruise_threshold(axis)),
+                                    moves.append(len(rig.toolhead.moves)))
+        release = self.calibrate(rig)
+        reason = ("start-up trigger at 1.069 mm on the normal 7.5 g threshold, before the cruise threshold "
+                  "became active, so the cruise value was not tested; the normal threshold is too close to "
+                  "the start-up jolt, and a lower homing_accel (now 5000 mm/s^2) softens it")
+        self.assert_dropped(rig, 12, reason)
+        self.assertEqual(metadata(rig)["cruise_threshold_calibration"]["reason"], reason)
+        release.assert_not_called()
+        self.assertEqual(len(rig.toolhead.moves), moves[-1] + 1)
+        self.assertEqual(rig.toolhead.moves[-1][0], [1.069, None, None])
+        self.assertTrue(any("X cruise check 1/5 at 2.5 g: failed (" + reason + ")" in line for line in rig.output))
+        self.assertTrue(any("X cruise threshold dropped: " + reason + ". The early home was reversed" in line
+                            for line in rig.output))
+        self.assertFalse(any("early trigger at 1.069" in line for line in rig.output))
+
     def test_spread_or_inactive_cruise_leaves_the_carriage_where_it_stopped(self):
         for check, reason in (({"travel_mm": 152.5}, "spread 2.5 mm"),
                               ({"cruise_threshold_active": False}, "never became active")):

@@ -440,7 +440,38 @@ After the ten checks pass, ordinary calibration also looks for a lower
    implausible travel, cancellation or shutdown aborts as before, without
    saving.
 
+A check home that triggers early before the cruise threshold became active
+(`cruise_threshold_active` false) triggered on the normal threshold during the
+start of the move, so the cruise value was not tested. The console reports a
+`start-up trigger ... on the normal ... g threshold`: the normal threshold is
+too close to the start-up jolt, and a lower `homing_accel` softens it. The
+outcome is the same as for any other failed check.
+
 The five homes never count towards the ten checks.
+
+### Pre-contact margin
+
+Before staging the threshold, ordinary calibration (not gentle mode or
+`NOTCH=AUTO`) compares it with the largest reading before contact on the
+discovery home and the ten checks:
+
+- `noise_g`: the largest reading compared with the threshold over the whole
+  move, from arming until the sensor batch that triggers, which is left out.
+  It includes the start-up jolt.
+- `cruise_peak_g`: the largest reading of steady travel only, as for the
+  [cruise threshold](#cruise-threshold).
+
+If the larger of the two reaches 80% of the threshold being saved, the console
+prints `calibration margin warning` with both numbers and which one is larger.
+A whole-move reading above the steady-travel one came outside steady travel,
+normally the start-up jolt: lower `homing_accel`. A steady-travel reading is
+usually the motor full-step tone, `homing_speed / rotation_distance *
+full_steps_per_rotation` (for example 350 Hz at 70 mm/s with
+`rotation_distance: 40` and 200 full steps); the warning gives that frequency
+from the rail's stepper config. Try a different `homing_speed` or the
+[notch filter](../advanced/notch.md). The warning changes nothing: the same
+threshold is saved. The numbers are saved in the model metadata as
+`pre_contact_margin`.
 
 ### Saving and ordinary homing
 

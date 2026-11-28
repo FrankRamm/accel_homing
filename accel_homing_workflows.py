@@ -97,6 +97,8 @@ CRUISE_PEAK_MARGIN_G = 0.1
 CRUISE_MIN_THRESHOLD_G = 1.0
 CRUISE_MAX_THRESHOLD_FRACTION = 0.75
 CRUISE_VERIFICATION_HOMES = 5
+# Calibration warns when a pre-contact reading reaches this share of the saved threshold.
+PRE_CONTACT_WARNING_FRACTION = 0.8
 SIMPLE_CALIBRATION = "impact20_mapped_axis_v1"
 REQUIRED_SUCCESSES = 10
 # Diagnostic captures only: retain the final discovery + ten checks and context.
@@ -3034,7 +3036,14 @@ class AccelHomingWorkflows:
                     raise self._error(reason + "; calibration aborted during the cruise threshold check")
                 checks.append(record)
                 spread = None
-                if quality == "early":
+                if quality == "early" and record.get("cruise_threshold_active") is not True:
+                    failure = ("start-up trigger at %.3f mm on the normal %.6g g threshold, before the cruise "
+                               "threshold became active, so the cruise value was not tested; the normal "
+                               "threshold is too close to the start-up jolt, and a lower homing_accel "
+                               "(now %.6g mm/s^2) softens it" % (
+                                   record.get("travel_mm_exact", record.get("travel_mm")), session["candidate"],
+                                   self._effective_homing_motion(axis)[1]))
+                elif quality == "early":
                     failure = reason
                 elif record.get("cruise_threshold_active") is not True:
                     failure = "the cruise threshold never became active"
@@ -3071,6 +3080,71 @@ class AccelHomingWorkflows:
         self._info("%s cruise threshold dropped: %s. %s; the final back-off is skipped. The threshold "
                    "qualified by the ten checks is still saved, without a cruise threshold" % (
                        axis.upper(), failure, ending % axis.upper()))
+
+    def _full_step_hz(self, axis, speed):
+        """Motor full-step frequencies at this speed, from the rail's stepper config."""
+        settings = self._status("configfile").get("settings", {})
+        rail = self.owner.rails_by_axis[axis]
+        steppers = rail.get_steppers() if callable(getattr(rail, "get_steppers", None)) else []
+        rates = set()
+        for stepper in steppers:
+            values = settings.get(stepper.get_name().lower()) if isinstance(settings, dict) else None
+            if not isinstance(values, dict):
+                continue
+            distance, steps = values.get("rotation_distance"), values.get("full_steps_per_rotation", 200)
+            if all(type(value) in (int, float) and math.isfinite(value) and value > 0
+                   for value in (distance, steps)):
+                rates.add(round(speed / distance * steps, 1))
+        return sorted(rates)
+
+    def _pre_contact_margin(self, axis, threshold):
+        """Largest pre-contact reading of the discovery and validation homes against the saved threshold."""
+        session = self.session
+        window = [session["records"][session["candidate_attempt"] - 1]] + session["validation_records"]
+
+        def measured(key):
+            return [value if type(value) in (int, float) and math.isfinite(value) else None
+                    for value in (record.get(key) for record in window)]
+
+        noise, cruise = measured("noise_g"), measured("cruise_peak_g")
+        worst_noise = max((value for value in noise if value is not None), default=None)
+        worst_cruise = max((value for value in cruise if value is not None), default=None)
+        worst = max((value for value in (worst_noise, worst_cruise) if value is not None), default=None)
+        speed, accel = self._effective_homing_motion(axis)
+        return {"homes": "discovery_and_validation", "noise_g": noise, "cruise_peak_g": cruise,
+                "worst_noise_g": worst_noise, "worst_cruise_peak_g": worst_cruise, "worst_g": worst,
+                "larger": (None if worst is None or worst_cruise is None else
+                           "steady_travel" if worst_cruise >= worst else "start_up"),
+                "threshold_g": threshold, "threshold_fraction": None if worst is None else worst / threshold,
+                "warning_fraction": PRE_CONTACT_WARNING_FRACTION,
+                "warning": worst is not None and worst >= PRE_CONTACT_WARNING_FRACTION * threshold,
+                "homing_speed_mm_s": speed, "homing_accel_mm_s2": accel,
+                "full_step_hz": self._full_step_hz(axis, speed)}
+
+    def _pre_contact_notice(self, axis, margin):
+        if not margin["warning"]:
+            return
+        speed, accel = margin["homing_speed_mm_s"], margin["homing_accel_mm_s2"]
+        tone = ("%s Hz" % "/".join("%.6g" % rate for rate in margin["full_step_hz"]) if margin["full_step_hz"]
+                else "homing_speed / rotation_distance * full_steps_per_rotation")
+        startup = "lower homing_accel (now %.6g mm/s^2)" % accel
+        steady = ("try a different homing_speed or the notch filter; at %.6g mm/s the motor full-step "
+                  "frequency, the usual tone, is %s" % (speed, tone))
+        advice = {
+            "start_up": "The start-up jolt is the larger one, so ordinary homes can trigger early as the move "
+                        "starts; %s and calibrate again." % startup,
+            "steady_travel": "The steady-travel vibration is the larger one, so ordinary homes can trigger early "
+                             "mid-travel; %s. Calibrate again after the change." % steady,
+        }.get(margin["larger"], "Steady travel was not measured, so the larger source is unknown. For a start-up "
+                                "jolt, %s; for steady-travel vibration, %s." % (startup, steady))
+        cruise = margin["worst_cruise_peak_g"]
+        self._info("%s calibration margin warning: before contact the discovery and validation homes read up to "
+                   "%.6g g over the whole move (steady travel: %s), %.0f%% of the %.6g g threshold being "
+                   "saved (warning from %.0f%%). %s The threshold is saved unchanged" % (
+                       axis.upper(), margin["worst_noise_g"] if margin["worst_noise_g"] is not None else cruise,
+                       "not measured" if cruise is None else "%.6g g" % cruise,
+                       100.0 * margin["threshold_fraction"], margin["threshold_g"],
+                       100.0 * PRE_CONTACT_WARNING_FRACTION, advice))
 
     def _qualified_validation_records(self):
         """Recheck the entire current-candidate window before any config writes."""
@@ -3187,6 +3261,7 @@ class AccelHomingWorkflows:
             if not exact:
                 threshold = self._calibration_saved_threshold(tested_threshold, weakest_peak)
         self._validate_calibration_threshold(threshold, "saved calibration threshold")
+        pre_contact = None if exact else self._pre_contact_margin(axis, threshold)
         margin = 0.0 if exact else float(Decimal(str(threshold)) - Decimal(str(tested_threshold)))
         margin_reduced = not exact and margin != CALIBRATION_THRESHOLD_MARGIN_G
         excess = self._travel_excess_summary(axis, qualified)
@@ -3228,7 +3303,8 @@ class AccelHomingWorkflows:
                     "physical_position_verified": False}
         if not exact:
             metadata.update(weakest_impact_peak_g=weakest_peak, threshold_margin_reduced=margin_reduced,
-                            impact_threshold_fraction=CALIBRATION_IMPACT_FRACTION)
+                            impact_threshold_fraction=CALIBRATION_IMPACT_FRACTION,
+                            pre_contact_margin=copy.deepcopy(pre_contact))
         if self.gentle_homing:
             metadata.update(gentle_homing=True, gentle_motion_noise=copy.deepcopy(session["gentle_motion_noise"]),
                             center_tolerance_mm=GENTLE_CENTER_TOLERANCE_MM,
@@ -3256,6 +3332,8 @@ class AccelHomingWorkflows:
             metadata["filter_sample_rate_hz"] = rates[0]
         encoded_metadata = json.dumps(metadata, separators=(",", ":"), allow_nan=False)
         self._travel_excess_notice(axis, excess, "validation homes")
+        if pre_contact is not None:
+            self._pre_contact_notice(axis, pre_contact)
         if session.get("auto_notch"):
             session["auto_notch_controller"].complete(session, metadata, qualified, noise_png)
             return
@@ -3306,7 +3384,8 @@ class AccelHomingWorkflows:
         if self.gentle_homing:
             result.update(gentle_homing=True, gentle_motion_noise=metadata["gentle_motion_noise"])
         else:
-            result.update(weakest_impact_peak_g=weakest_peak, threshold_margin_reduced=margin_reduced)
+            result.update(weakest_impact_peak_g=weakest_peak, threshold_margin_reduced=margin_reduced,
+                          pre_contact_margin=copy.deepcopy(pre_contact))
         if recovery is not None:
             result.update(accuracy_recovery=dict(recovery), source_accuracy=session["source_accuracy"])
         save = session["save_config"]

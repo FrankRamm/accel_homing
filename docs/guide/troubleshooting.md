@@ -150,6 +150,25 @@ threshold further would only hit it harder, so calibration stops after the
 third return. Centre XY again and check the travel path. If the spot is a known
 harmless vibration, restart with a higher `START_THRESHOLD`.
 
+**What you see:** calibration succeeds but prints `calibration margin warning`,
+or ordinary homes of a freshly calibrated axis trigger early.
+
+A reading before contact reached 80% of the saved threshold, so ordinary homes
+can trigger on motion instead of the stop. The message says whether the
+start-up jolt or steady-travel vibration is larger. For the start-up jolt,
+lower `homing_accel`. For steady travel, try a different `homing_speed` or the
+[notch filter](../advanced/notch.md); the message names the motor full-step
+frequency, the usual tone. Calibrate again after the change. See
+[pre-contact margin](calibration.md#pre-contact-margin).
+
+**What you see:** `cruise threshold dropped: start-up trigger at ... mm on the
+normal ... g threshold`.
+
+A cruise check home triggered before the cruise threshold became active, so
+the normal threshold fired on the start-up jolt. The cruise value was not the
+cause. The normal model is still saved and the axis is left unhomed. Lower
+`homing_accel` and calibrate again.
+
 **What you see:** calibration stops with `this is spread rejection 3 in this
 run`.
 
@@ -242,6 +261,10 @@ Checks:
 - A large `stop_request_after_onset_ms` points to a slow or batched sensor
   stream or a busy host; a large push with a small request delay points to the
   stepper MCU or its connection.
+- On Kalico, check the X/Y TMC `home_current`. Installers before this version
+  commented it out, so the motors home at `run_current` and push harder into
+  the stop. Reinstalling prints a note for each such line; uncomment it by
+  hand.
 
 To see whether the position belief was wrong before the home, compare these
 fields of the first pass. They are diagnostic only.
