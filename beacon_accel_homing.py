@@ -60,7 +60,7 @@ BASELINE_MAX_SAMPLES = 65536  # bounded pre-arm history, never silently evicted
 IMPACT_WINDOW = 0.015      # s after the onset in which the impact peak is kept
 IDLE_CLEANUP = 3.0         # s, closes a homing session left open by an error
 MAX_SHORT_HOME_RETRIES = 2     # re-homes after a G28 travel below min_home_dist
-MAX_CONFIRM_REHOMES = 5        # re-homes of one G28 until two touches in a row agree
+MAX_CONFIRM_REHOMES = 5        # re-homes of one G28 until a touch repeats an earlier one
 CONFIRM_CRUISE_TIME = 0.040    # s after the ramp in which a trigger may still be the start of the move
 CONFIRM_CRUISE_MARGIN = 2.0    # mm a confirmation approach travels beyond that
 CONFIRM_SPEED_WINDOW = 0.010   # s, window for the commanded speed around a confirmation touch
@@ -1120,6 +1120,13 @@ class BeaconAccelHoming:
         # Plus what earlier homes showed this axis needs on top of the estimate.
         return max(distance, self.min_home_dist[axis], needed) + self.confirm_extra.get(axis, 0.0)
 
+    @staticmethod
+    def _room_behind_stop(rail):
+        """mm from the stop to the far limit of the rail: the longest back-off there is."""
+        info = rail.get_homing_info()
+        low, high = rail.get_range()
+        return info.position_endstop - low if info.positive_dir else high - info.position_endstop
+
     def _lengthen_confirmation(self, axis, rail, distance):
         """A touch found the stop again while the move still accelerated: come from further back.
 
@@ -1131,8 +1138,10 @@ class BeaconAccelHoming:
         if math.isfinite(speed) and speed > 0.0:
             extra = max(extra, CONFIRM_LENGTHEN_TIME * speed)
         grown = self.confirm_extra.get(axis, 0.0)
-        if grown + extra > CONFIRM_LENGTHEN_STEPS * extra + 1e-9:
-            # Something else keeps the touches from steady speed; more room does not help.
+        if (grown + extra > CONFIRM_LENGTHEN_STEPS * extra + 1e-9
+                or distance + extra > self._room_behind_stop(rail) + 1e-9):
+            # Something else keeps the touches from steady speed, or the rail
+            # ends before a longer back-off: more room does not help, or is not there.
             return distance
         self.confirm_extra[axis] = grown + extra
         logging.info("accel_homing: %s confirmation touch was still accelerating at the stop; "
@@ -1265,15 +1274,19 @@ class BeaconAccelHoming:
           up). It is repeated from the same start. Two touches from one start
           that stop at the same place, both past the start of the move,
           confirm that place.
-        - A touch at the candidate while the move still accelerated shows the
+        - A touch at the stop while the move still accelerated shows the
           back-off is too short for this machine: it grows, see
-          _lengthen_confirmation.
+          _lengthen_confirmation. Within the window of the candidate that
+          touch is the candidate from then on. Short of it (only after the
+          longer first back-off below) it may as well be a false trigger: the
+          candidate stays and the approaches start that much further back.
 
         A first touch that travelled less than the confirmation distance may
         be a home that began on the stop, its trigger late by up to that
         travel. The back-off then goes that much further, to the confirmation
-        distance behind where the home began, so that the touch which follows
-        is past the start of its move wherever the stop is.
+        distance behind where the home began (as far as the rail has room),
+        so that the touch which follows is past the start of its move
+        wherever the stop is.
 
         A trigger at the start of a move confirms nothing: those repeat at
         the same travel. The origin is the last touch.
@@ -1289,13 +1302,24 @@ class BeaconAccelHoming:
         # the approaches start. back: how far behind the last trigger the next
         # one starts. tried: the touches from that start which stopped short,
         # as (travel, record, past the start of the move).
-        candidate, expected, tried = record, distance, []
-        if travels[0] is not None and 0.0 <= travels[0] < distance:
-            expected = distance + travels[0]
+        first, candidate, expected, tried = record, record, distance, []
+        room = self._room_behind_stop(rail)
+        short_first = travels[0] is not None and 0.0 <= travels[0] < distance
+        if short_first:
+            # That much further, as far as the rail has room behind the stop.
+            expected = max(distance, min(distance + travels[0], room))
         back = expected
-        # false_trigger: some touch was not at the stop. late: the stop was
-        # found closer than the candidate, by short touches at one place.
-        false_trigger, late = False, False
+        # allowed: how much closer than the first trigger the stop can be
+        # without a false trigger: only a first trigger that came late puts it
+        # closer, by no more than it travelled. nearer: how much closer the
+        # candidate has moved through touches that lengthened the back-off.
+        allowed = SECOND_TOUCH_TOLERANCE + (travels[0] if short_first else 0.0)
+        nearer = 0.0
+        # false_trigger: some touch was not at the stop. late: the home began
+        # on its stop, so the first trigger came late and the stop is closer.
+        # unplaced: the touch that lengthened the back-off short of the
+        # candidate, as (its distance from the start in use, record).
+        false_trigger, late, unplaced = False, False, None
 
         def listed():
             return "/".join("?" if t is None else "%.2f" % t for t in travels)
@@ -1330,16 +1354,48 @@ class BeaconAccelHoming:
             again = travel is not None and within(travel, expected, candidate)  # the candidate
             repeat = travel is not None and any(  # an earlier touch from this start, also past it
                 item[2] and within(travel, item[0], item[1]) for item in tried)
-            if past and (again or repeat):
-                # Short touches that agree were on the stop; any other was not.
-                false_trigger = false_trigger or len(tried) > (0 if again else 1)
-                late = not again
+            if again and unplaced is not None and not within(travel, *unplaced):
+                # The candidate is the stop, so that touch stopped short of it.
+                false_trigger = True
+            if past and again:
+                # Short touches this one repeats as well were at the stop too: a
+                # first trigger that came late leaves them a little short of
+                # the back-off. Any other short touch was not at the stop, and
+                # neither was a candidate that crept closer than is allowed.
+                same = short_first and candidate is first and all(
+                    within(travel, item[0], item[1]) for item in tried)
+                false_trigger = (false_trigger or (bool(tried) and not same)
+                                 or nearer + expected - travel > allowed + 1e-9)
                 break
-            if again and record.get("steady_before_trigger") is False:
-                # The candidate again, but nothing is proven while the move accelerates.
-                distance = self._lengthen_confirmation(axis, rail, distance)
+            if past and repeat:
+                # Two short touches that agree put the stop closer than the
+                # candidate. Only a first trigger that came late explains that
+                # without a false trigger; after any other first touch 'allowed'
+                # is the window, which a short touch is always outside of.
+                late = len(tried) == 1 and candidate is first and expected - travel <= allowed
+                false_trigger = false_trigger or not late
+                break
+            # After a short first touch the stop lies anywhere from the
+            # confirmation distance to 'expected' from this start.
+            at_stop = again or (travel is not None
+                                and distance - SECOND_TOUCH_TOLERANCE <= travel < expected)
+            if at_stop and record.get("steady_before_trigger") is False:
+                # The stop again, but nothing is proven while the move accelerates.
+                grown = self._lengthen_confirmation(axis, rail, distance)
                 false_trigger = false_trigger or bool(tried)
-                candidate, expected, back, tried = record, distance, distance, []
+                if again:
+                    nearer += expected - travel
+                    candidate, expected, back, tried, unplaced = record, grown, grown, [], None
+                else:
+                    # Short of the candidate: the stop if the first trigger came
+                    # late, a false trigger otherwise. The candidate stays and
+                    # the approaches start that much further back, as far as
+                    # the rail has room behind the candidate, so that any other
+                    # place still takes two touches at steady speed.
+                    moved = max(0.0, min(grown - distance, room - expected))
+                    back, expected, tried = travel + moved, expected + moved, []
+                    unplaced = (back, record)
+                distance = grown
             elif travel is not None and travel < expected:
                 # Return to where this approach started and touch again.
                 back = travel
@@ -1350,7 +1406,7 @@ class BeaconAccelHoming:
                     # Ran clearly past the candidate, so that trigger was not the stop.
                     self._note_false_cruise_trigger(axis, candidate)
                 false_trigger = True
-                candidate, expected, back, tried = record, distance, distance, []
+                candidate, expected, back, tried, unplaced = record, distance, distance, [], None
         record["stop_confirmed"] = True
         record["confirm_dist_mm"] = distance
         record["confirm_travels_mm"] = tuple(None if t is None else round(t, 3) for t in travels)

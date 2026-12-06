@@ -242,12 +242,14 @@ Details:
 - When a confirmation touch finds the stop again while the move still
   accelerated, the estimate of the ramp was too short (input shaping stretches
   it). The back-off of that axis then grows by 30 ms of travel, at least 2 mm,
-  and stays longer until Klipper restarts; at most five times. The log has one
-  line; that home takes one more touch.
+  and stays longer until Klipper restarts; at most five times, and never past
+  the end of the rail. The log has one line; that home takes one more touch,
+  two when it began on the stop.
 - After a first touch that travelled less than the confirmation distance, the
-  back-off goes that much further: to the confirmation distance behind where
-  the home began. A home that began on the stop triggers late by up to that
-  travel, and its next touch is then past the start of the move either way.
+  back-off goes that much further, as far as the rail has room: to the
+  confirmation distance behind where the home began. A home that began on the
+  stop triggers late by up to that travel, and its next touch is then past the
+  start of the move either way.
 - Steps lost while a touch pushes into the stop make the next approach longer.
   The window allows for that push (`post_trigger_mm`, at most 1.5 mm more).
 - Re-homes use the normal threshold, never the
@@ -274,7 +276,12 @@ Limits:
 - Something that triggers at one fixed position (a cable that snags, a damaged
   rail) triggers there twice and is confirmed like a stop.
 - A trigger within the window of the stop is taken as the stop. The origin
-  can then be off by up to 1.5 mm.
+  can then be off by up to 1.5 mm plus the steps lost by the touch before it.
+- Two false triggers can agree. A trigger while a move starts, followed by a
+  trigger at steady speed within the window of it (3 to 4.5 mm of travel), is
+  confirmed away from the stop. So are two triggers at steady speed at the
+  same place. Each needs a reading over the normal threshold during steady
+  travel.
 - A Kalico stepper-section `min_home_dist` adds Kalico's own re-home to a
   short touch. A false trigger on the confirmation touch then ends G28 with an
   error instead of being repeated. Leave that option disabled.

@@ -238,20 +238,33 @@ known distance, so the stop is confirmed there.`
 The detector stops the move on one reading over the threshold. This time
 vibration reached it before the stop did, and the
 [confirmation touch](configuration.md#confirmation-touch) caught it: the home
-is correct. Before the confirmation touch existed, that trigger was the origin.
+is correct, except in the last two entries below. Before the confirmation
+touch existed, that trigger was the origin.
 
 The travels tell where it happened:
 
-- A first travel of a few millimetres: the start of the move. The acceleration
-  ramp shook the sensor over the normal threshold. Lower `homing_accel` and
-  calibrate the axis again.
+- A first travel of a few millimetres, then a long one (for example
+  `1.20/160.00/10.00`): the start of the move. The acceleration ramp shook the
+  sensor over the normal threshold. Lower `homing_accel` and calibrate the
+  axis again.
 - A first travel well into the move: steady travel. If the log line of that
   touch has `cruise threshold ... g`, the cruise threshold fired; see the next
   entry. Otherwise the normal threshold is too close to the travel vibration:
   try a different `homing_speed` or the [notch filter](../advanced/notch.md)
   and calibrate again.
-- A short travel after the first touch (for example `150.00/1.20/10.00`): the
+- A short travel after the first touch (for example `150.00/1.20/10.00`, or
+  `5.00/1.20/15.00` for a home that began 5 mm from the stop): the
   confirmation touch itself triggered as it started, and was repeated.
+- Two short travels that agree (for example `150.00/7.00/7.10`): two touches
+  from one start stopped at the same place, short of the trigger before them,
+  and that place was taken as the stop. Either that earlier trigger was false,
+  or something triggers at that position: check the home, and look for a
+  cable that snags or a damaged rail if it repeats there.
+- Travels a little short of a back-off that grew (for example
+  `150.00/8.50/11.50`, with `back-off is 13.00 mm until restart` in the log):
+  each touch stopped within the window of the one before, but together they
+  put the stop more than 1.5 mm nearer than the first trigger. One of them
+  came early: check the home.
 
 It is occasional by nature: the reading only sometimes gets that high. If it
 happens on most homes, calibrate the axis again. Calibration now saves a
@@ -276,7 +289,8 @@ mid-travel`. Calibrate the axis again (no restart needed first), or set
 and none repeated an earlier trigger from the <D> mm confirmation distance
 within 1.5 mm at steady speed`. Klipper switches the motors off.
 
-No touch stopped where an earlier one had. Read the travels:
+No touch repeated an earlier one within the window at steady speed. Read the
+travels:
 
 - Most of them a few millimetres: the axis triggers as nearly every move
   starts. The threshold is far too close to the start-up jolt. Lower
@@ -284,10 +298,15 @@ No touch stopped where an earlier one had. Read the travels:
 - Travels that keep changing: triggers at random places. The threshold is in
   the travel vibration. Calibrate again; try another `homing_speed` or the
   [notch filter](../advanced/notch.md).
-- The same travel every time, a little longer than `<D>` (for example
-  `175.00/12.10/12.10/...`): steps are lost while each touch pushes into the
-  stop, more than the window allows. Lower `homing_speed`; see
+- The same travel every time, longer than `<D>` by more than the window (for
+  example `175.00/13.60/13.60/...`): steps are lost while each touch pushes
+  into the stop. The window allows 1.5 mm plus the push after the trigger,
+  3 mm at most. Lower `homing_speed`; see
   [the axis loses position or skips steps](#the-axis-loses-position-or-skips-steps-after-homing).
+- The same travel every time, about `<D>` (for example
+  `150.00/25.00/25.00/...`): every touch found the stop while the move still
+  accelerated, and the back-off had already grown five times. Raise
+  `confirm_dist` or lower `homing_speed`.
 - Travels that grow by the same step (for example
   `150.00/10.00/13.00/16.00/19.00/22.00`): every touch found the stop, but
   while the move still accelerated, and the back-off grew each time. The

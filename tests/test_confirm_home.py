@@ -255,6 +255,106 @@ class ConfirmHomeTests(unittest.TestCase):
         kin.home(state.homing)
         self.assertEqual(self.targets(obj), [[16.0, None, None], [10.0, None, None], [5.0, None, None]])
         self.assertEqual(state.notices, [])
+        # Just over the window short, then a little further once the push of that
+        # touch is lost: the last touch repeats both. All three were on the stop.
+        obj, kin, state = self.machine("x", {"x": [1.65, 10.0, 10.25]})
+        with self.assertLogs(level="INFO") as logs:
+            kin.home(state.homing)
+        self.assertEqual(self.targets(obj), [[11.65, None, None], [10.0, None, None], [5.0, None, None]])
+        self.assertEqual(state.notices, [])
+        self.assertIn("accel_homing: X stop confirmed by a second touch (travels 1.65/10.00/10.25 mm)",
+                      [r.getMessage() for r in logs.records])
+        # A short touch the last one does not repeat was a false trigger.
+        for script in ([1.65, 7.0, 10.25], [1.65, 7.0, 10.0, 10.25]):
+            with self.subTest(script=script):
+                obj, kin, state = self.machine("x", {"x": script})
+                kin.home(state.homing)
+                self.assertEqual(len(state.notices), 1)
+        # So was one short of a candidate that is not the first touch.
+        accelerating, steady = {"steady_before_trigger": False}, {"steady_before_trigger": True}
+        obj, kin, state = self.machine("x", {"x": [5.0, 15.0, 11.4, 11.6]},
+                                       extras={"x": [{}, accelerating, steady, steady]})
+        kin.home(state.homing)
+        self.assertEqual(self.targets(obj)[:3], [[15.0, None, None], [13.0, None, None], [11.4, None, None]])
+        self.assertEqual(len(state.notices), 1)
+        # After a long first approach no short touch was at the stop.
+        obj, kin, state = self.machine("x", {"x": [150.0, 8.4, 8.6]})
+        kin.home(state.homing)
+        self.assertEqual(len(state.notices), 1)
+
+    def test_began_on_its_stop_is_said_only_when_the_first_trigger_can_explain_it(self):
+        accelerating, steady = {"steady_before_trigger": False}, {"steady_before_trigger": True}
+
+        def run(script, extras=None):
+            obj, kin, state = self.machine("x", {"x": script}, extras={"x": extras} if extras else None)
+            with self.assertLogs(level="INFO") as logs:
+                kin.home(state.homing)
+            self.assertIs(obj.last["x"]["stop_confirmed"], True)
+            began = any("began on its stop" in r.getMessage() for r in logs.records)
+            return began, len(state.notices)
+
+        # A trigger 3 mm late puts the stop at most 3 mm closer, within the window.
+        self.assertEqual(run([3.0, 8.5, 8.5]), (True, 0))
+        self.assertEqual(run([3.0, 8.4, 8.4]), (False, 1))
+        # The stop is where the last touch found it, not the touch it repeats.
+        self.assertEqual(run([3.0, 8.4, 8.6]), (True, 0))
+        self.assertEqual(run([3.0, 8.6, 8.4]), (False, 1))
+        # Steps lost by the first touch lengthen the next approach; they bring no stop closer.
+        self.assertEqual(run([3.0, 8.4, 8.4], [{"post_trigger_mm": 1.0}, {}, {}]), (False, 1))
+        # From the confirmation distance on, the plain back-off: nothing came late.
+        self.assertEqual(run([10.0, 7.0, 7.0]), (False, 1))
+        # A candidate that is not the first touch was approached from a known
+        # distance: the first trigger explains nothing about it.
+        self.assertEqual(run([5.0, 15.0, 9.0, 9.0], [{}, accelerating, steady, steady]), (False, 1))
+        # Neither does a first travel that is unknown.
+        self.assertEqual(run([None, 7.0, 7.0]), (False, 1))
+        obj, kin, state = self.machine("x", {"x": [None, 7.0, 7.0]})
+        kin.home(state.homing)
+        self.assertIn("Touches travelled ?/7.00/7.00 mm", state.notices[0])
+        # 1.2 mm late cannot put it 3 mm closer: one of the triggers was false.
+        self.assertEqual(run([1.2, 8.0, 8.2]), (False, 1))
+        # A third place in between was a false trigger whatever the first one was.
+        self.assertEqual(run([3.0, 6.0, 10.0, 10.1]), (False, 1))
+        # After a long first approach nothing came late.
+        self.assertEqual(run([150.0, 7.0, 7.1]), (False, 1))
+        obj, kin, state = self.machine("x", {"x": [150.0, 7.0, 7.1]})
+        kin.home(state.homing)
+        self.assertIn("Touches travelled 150.00/7.00/7.10 mm", state.notices[0])
+
+    def test_longer_first_back_off_stays_on_the_rail(self):
+        # confirm_dist over half the rail: 70 mm + the 60 mm travelled does not
+        # fit on 120 mm. The back-off takes the room there is.
+        for positive, target in ((False, 120.0), (True, 0.0)):
+            with self.subTest(positive=positive):
+                obj, kin, state = self.machine("x", {"x": [60.0, 120.0]}, bounds=(0.0, 120.0),
+                                               positive=positive, options={"confirm_dist": "70"})
+                kin.home(state.homing)
+                self.assertEqual(self.targets(obj)[0], [target, None, None])
+                self.assertEqual(len(self.rehomes(state)), 1)
+                self.assertEqual(state.notices, [])
+        # The room is what lies behind the stop, also with the stop inside the
+        # range: at 10 on 0..130 there are 120 mm, at 120 on 10..130 there are 110.
+        for positive, stop, bounds, travel, target in ((False, 10.0, (0.0, 130.0), 120.0, 130.0),
+                                                       (True, 120.0, (10.0, 130.0), 110.0, 10.0)):
+            with self.subTest(positive=positive, stop=stop):
+                rail_info = info(speed=100.0, retract=0.0)._replace(positive_dir=positive,
+                                                                    position_endstop=stop)
+                obj, kin, state = self.machine("x", {"x": [60.0, travel]}, bounds=bounds,
+                                               homing_info=rail_info, options={"confirm_dist": "70"})
+                kin.home(state.homing)
+                self.assertEqual(self.targets(obj)[0], [target, None, None])
+                self.assertEqual(len(self.rehomes(state)), 1)
+                self.assertEqual(state.notices, [])
+        # With room for it, the whole sum.
+        obj, kin, state = self.machine("x", {"x": [45.0, 115.0]}, bounds=(0.0, 120.0),
+                                       options={"confirm_dist": "70"})
+        kin.home(state.homing)
+        self.assertEqual(self.targets(obj)[0], [115.0, None, None])
+        # Never less than the confirmation distance: that one must fit.
+        obj, kin, state = self.machine("x", {"x": [60.0]}, bounds=(0.0, 65.0),
+                                       options={"confirm_dist": "70"})
+        with self.assertRaisesRegex(CommandError, r"X back-off target 70\.000 outside"):
+            kin.home(state.homing)
 
     def test_start_of_move_triggers_in_a_row_are_repeated_from_the_same_start(self):
         obj, kin, state = self.machine("x", {"x": [150.0, 1.2, 1.3, 10.0]})
@@ -321,7 +421,8 @@ class ConfirmHomeTests(unittest.TestCase):
         obj, kin, state = self.machine("x", {"x": [150.0, 4.0, 4.0]}, extras={"x": [{}, steady, steady]})
         kin.home(state.homing)
         self.assertEqual(self.targets(obj), [[10.0, None, None], [4.0, None, None], [5.0, None, None]])
-        # A short touch while the move accelerated is the start of the move: never remembered.
+        # A short touch while the move accelerated is the start of the move: it
+        # never confirms and is never confirmed.
         obj, kin, state = self.machine("x", {"x": [150.0, 8.0, 8.0, 8.0, 8.0, 8.0]},
                                        extras={"x": [{}] + [accelerating] * 5})
         with self.assertRaisesRegex(CommandError, "X stop not confirmed"):
@@ -380,6 +481,256 @@ class ConfirmHomeTests(unittest.TestCase):
         kin.home(state.homing)
         self.assertEqual(self.targets(obj)[:3], [[10.0, None, None], [8.0, None, None], [8.0, None, None]])
         self.assertEqual(obj.confirm_extra, {})
+
+    def test_lengthening_starts_over_from_the_touch_that_caused_it(self):
+        accelerating, steady = {"steady_before_trigger": False}, {"steady_before_trigger": True}
+
+        def run(script, extras, **kwargs):
+            obj, kin, state = self.machine("x", {"x": script}, extras={"x": extras}, **kwargs)
+            kin.home(state.homing)
+            return obj, state
+
+        # A touch inside the window but short of the back-off lengthens too.
+        obj, state = run([150.0, 9.9, 13.0], [{}, accelerating, steady])
+        self.assertEqual(self.targets(obj)[:2], [[10.0, None, None], [13.0, None, None]])
+        self.assertEqual(obj.confirm_extra, {"x": 3.0})
+        # The short touches of the old start are forgotten: 7.2 mm does not
+        # repeat the 7.0 mm of an approach that started 3 mm nearer.
+        obj, state = run([150.0, 7.0, 10.0, 7.2, 13.0], [{}, steady, accelerating, steady, steady])
+        self.assertEqual(len(self.rehomes(state)), 4)
+        self.assertEqual(self.targets(obj), [[10.0, None, None], [7.0, None, None], [13.0, None, None],
+                                             [7.2, None, None], [5.0, None, None]])
+        # The lengthening touch is the candidate: its own push counts from then on.
+        obj, state = run([150.0, 10.0, 15.8],
+                         [{}, {"steady_before_trigger": False, "post_trigger_mm": 1.4}, steady])
+        self.assertEqual(len(self.rehomes(state)), 2)
+        # A false trigger before it is still reported, and does not stop the lengthening.
+        obj, state = run([150.0, 3.0, 10.0, 13.0], [{}, {}, accelerating, steady])
+        self.assertEqual(self.targets(obj)[:3], [[10.0, None, None], [3.0, None, None], [13.0, None, None]])
+        self.assertEqual(len(state.notices), 1)
+        self.assertIn("Touches travelled 150.00/3.00/10.00/13.00 mm", state.notices[0])
+        self.assertEqual(obj.confirm_extra, {"x": 3.0})
+        # After the longer first back-off it grows from the plain distance.
+        obj, state = run([5.0, 15.0, 13.0], [{}, accelerating, steady])
+        self.assertEqual(self.targets(obj), [[15.0, None, None], [13.0, None, None], [5.0, None, None]])
+        self.assertEqual(obj.last["x"]["confirm_dist_mm"], 13.0)
+        self.assertEqual(obj.confirm_extra, {"x": 3.0})
+
+    def test_home_on_the_stop_with_a_long_ramp_lengthens_the_back_off(self):
+        # Resting on the stop the first trigger comes late with the belts wound
+        # up, and the longer back-off leaves the carriage only the confirmation
+        # distance away. On a machine that ramps longer than estimated the touch
+        # from there still accelerates: outside the window of the candidate, so
+        # only perhaps the stop. It lengthens the back-off, but the first touch
+        # stays the candidate: the next approach starts 3 mm further back, and
+        # two steady touches from there agree.
+        accelerating, steady = {"steady_before_trigger": False}, {"steady_before_trigger": True}
+        for first in (1.6, 3.0, 6.0, 9.9):
+            with self.subTest(first=first):
+                obj, kin, state = self.machine("x", {"x": [first, 10.0, 13.0, 13.0]},
+                                               extras={"x": [{}, accelerating, steady, steady]})
+                with self.assertLogs(level="INFO") as logs:
+                    kin.home(state.homing)
+                self.assertEqual(self.targets(obj), [[10.0 + first, None, None], [13.0, None, None],
+                                                     [13.0, None, None], [5.0, None, None]])
+                self.assertEqual(obj.confirm_extra, {"x": 3.0})
+                self.assertEqual(obj.last["x"]["confirm_dist_mm"], 13.0)
+                self.assertEqual(state.notices, [])
+                self.assertTrue(any("X began on its stop" in r.getMessage() for r in logs.records))
+        # Still accelerating from there: it grows again, from that start.
+        obj, kin, state = self.machine("x", {"x": [3.0, 10.0, 13.0, 16.0, 16.0]},
+                                       extras={"x": [{}, accelerating, accelerating, steady, steady]})
+        kin.home(state.homing)
+        self.assertEqual(self.targets(obj)[:4], [[13.0, None, None], [13.0, None, None],
+                                                 [16.0, None, None], [16.0, None, None]])
+        self.assertEqual(obj.confirm_extra, {"x": 6.0})
+        self.assertEqual(state.notices, [])
+        # A touch in the window of both was the stop again: one touch is enough.
+        obj, kin, state = self.machine("x", {"x": [1.6, 10.0, 13.2]}, extras={"x": [
+            {}, dict(accelerating, post_trigger_mm=0.2), steady]})
+        kin.home(state.homing)
+        self.assertEqual(self.targets(obj), [[11.6, None, None], [13.0, None, None], [5.0, None, None]])
+        self.assertEqual(state.notices, [])
+        # That touch may as well be a false trigger while the move started. It
+        # is never the candidate: one steady trigger near it confirms nothing,
+        # and the stop is confirmed where the first touch found it.
+        obj, kin, state = self.machine("x", {"x": [3.0, 9.0, 13.0, 16.0]},
+                                       extras={"x": [{}, accelerating, steady, steady]})
+        kin.home(state.homing)
+        self.assertEqual(self.targets(obj), [[13.0, None, None], [12.0, None, None],
+                                             [13.0, None, None], [5.0, None, None]])
+        self.assertEqual(len(state.notices), 1)
+        self.assertIn("Touches travelled 3.00/9.00/13.00/16.00 mm", state.notices[0])
+        # The short touches of the old start are forgotten when the start moves:
+        # 11.2 mm from the new one is not where 11.0 mm from the old one was.
+        obj, kin, state = self.machine("x", {"x": [3.0, 11.0, 10.0, 11.2, 16.0]},
+                                       extras={"x": [{}, steady, accelerating, steady, steady]})
+        kin.home(state.homing)
+        self.assertEqual(self.targets(obj), [[13.0, None, None], [11.0, None, None], [13.0, None, None],
+                                             [11.2, None, None], [5.0, None, None]])
+        self.assertEqual(len(state.notices), 1)
+        # From the usual rest 5 mm from the stop: a false trigger 9 mm into the
+        # approach and one stray near it are not a stop. The touch is repeated
+        # and runs on to where the first one found it.
+        obj, kin, state = self.machine("x", {"x": [5.0, 9.0, 12.2, 18.0]},
+                                       extras={"x": [{}, accelerating, steady, steady]})
+        kin.home(state.homing)
+        self.assertEqual(self.targets(obj), [[15.0, None, None], [12.0, None, None],
+                                             [12.2, None, None], [5.0, None, None]])
+        self.assertEqual(len(state.notices), 1)
+        # Only from the confirmation distance on, less the window: a shorter
+        # touch that accelerates is the start of the move.
+        obj, kin, state = self.machine("x", {"x": [3.0, 8.5, 16.0]},
+                                       extras={"x": [{}, accelerating, steady]})
+        kin.home(state.homing)
+        self.assertEqual(self.targets(obj), [[13.0, None, None], [11.5, None, None], [5.0, None, None]])
+        self.assertEqual(obj.confirm_extra, {"x": 3.0})
+        self.assertEqual(len(state.notices), 1)    # 8.5 mm was short of the confirmed stop
+        obj, kin, state = self.machine("x", {"x": [3.0] + [8.4] * 5},
+                                       extras={"x": [{}] + [accelerating] * 5})
+        with self.assertRaisesRegex(CommandError, "X stop not confirmed"):
+            kin.home(state.homing)
+        self.assertEqual(obj.confirm_extra, {})
+        # A steady touch there needs no more room: confirmed by its repeat.
+        obj, kin, state = self.machine("x", {"x": [3.0, 10.0, 10.0]},
+                                       extras={"x": [{}, steady, steady]})
+        kin.home(state.homing)
+        self.assertEqual(obj.confirm_extra, {})
+        self.assertEqual(state.notices, [])
+        # Only up to the back-off: a touch that ran past its candidate while it
+        # still accelerated is the new candidate, not the stop again. Nothing
+        # lengthens and the false trigger is reported.
+        for script, first_target in (([150.0, 13.1, 10.0], 10.0), ([3.0, 16.2, 10.0], 13.0)):
+            with self.subTest(script=script):
+                obj, kin, state = self.machine("x", {"x": script}, extras={"x": [{}, accelerating, {}]})
+                kin.home(state.homing)
+                self.assertEqual(self.targets(obj), [[first_target, None, None], [10.0, None, None],
+                                                     [5.0, None, None]])
+                self.assertEqual(obj.confirm_extra, {})
+                self.assertEqual(len(state.notices), 1)
+        obj, kin, state = self.machine("x", {"x": [150.0, 13.1, 10.0]},
+                                       extras={"x": [CRUISE, accelerating, {}]})
+        kin.home(state.homing)
+        self.assertEqual((obj.cruise_suspended, obj.confirm_extra), ({"x"}, {}))
+        # At the five-step limit nothing grows and the start stays: the error
+        # names the distance in use.
+        obj, kin, state = self.machine("x", {"x": [3.0] + [25.0] * 5},
+                                       extras={"x": [{}] + [accelerating] * 5})
+        obj.confirm_extra["x"] = 15.0
+        with self.assertRaisesRegex(CommandError, r"from the 25\.0 mm confirmation distance"):
+            kin.home(state.homing)
+        self.assertEqual(self.targets(obj), [[28.0, None, None]] + [[25.0, None, None]] * 4)
+        self.assertEqual(obj.confirm_extra, {"x": 15.0})
+
+    def test_lengthened_back_off_stays_on_the_rail(self):
+        # 12 mm of rail behind the stop: 10 + 3 mm does not fit. Nothing grows,
+        # nothing is kept for the next G28, and the home goes on from 10 mm.
+        accelerating, steady = {"steady_before_trigger": False}, {"steady_before_trigger": True}
+        obj, kin, state = self.machine("x", {"x": [0.3, 8.5, 10.3]}, bounds=(0.0, 12.0),
+                                       extras={"x": [{}, accelerating, steady]})
+        kin.home(state.homing)
+        self.assertEqual(self.targets(obj)[:2], [[10.3, None, None], [8.5, None, None]])
+        self.assertIs(obj.last["x"]["stop_confirmed"], True)
+        self.assertEqual(obj.confirm_extra, {})
+        obj, kin, state = self.machine("x", {"x": [11.0, 10.0, 10.0]}, bounds=(0.0, 12.0), positive=True,
+                                       extras={"x": [{}, accelerating, steady]})
+        kin.home(state.homing)
+        self.assertEqual(self.targets(obj), [[2.0, None, None], [2.0, None, None], [7.0, None, None]])
+        self.assertEqual(obj.confirm_extra, {})
+        # Never a way to pass: touches that all accelerate still end in the error.
+        obj, kin, state = self.machine("x", {"x": [11.0] + [10.0] * 5}, bounds=(0.0, 12.0),
+                                       extras={"x": [{}] + [accelerating] * 5})
+        with self.assertRaisesRegex(CommandError, r"X stop not confirmed.*from the 10\.0 mm"):
+            kin.home(state.homing)
+        self.assertEqual(obj.confirm_extra, {})
+        # Exactly the room there is still grows; one step more does not.
+        obj, kin, state = self.machine("x", {"x": [150.0, 10.0, 13.0, 13.0]}, bounds=(0.0, 13.0),
+                                       extras={"x": [{}, accelerating, accelerating, steady]})
+        kin.home(state.homing)
+        self.assertEqual(self.targets(obj)[:3], [[10.0, None, None], [13.0, None, None], [13.0, None, None]])
+        self.assertEqual(obj.confirm_extra, {"x": 3.0})
+        # The room is what lies behind the stop, with the stop inside the range.
+        for positive, stop, bounds, target in ((False, 10.0, (0.0, 25.0), 23.0), (True, 20.0, (5.0, 30.0), 7.0)):
+            with self.subTest(positive=positive):
+                rail_info = info(speed=100.0, retract=0.0)._replace(positive_dir=positive,
+                                                                    position_endstop=stop)
+                obj, kin, state = self.machine("x", {"x": [150.0, 10.0, 13.0, 13.0]}, bounds=bounds,
+                                               homing_info=rail_info,
+                                               extras={"x": [{}, accelerating, accelerating, steady]})
+                kin.home(state.homing)
+                self.assertEqual(self.targets(obj)[1:3], [[target, None, None], [target, None, None]])
+                self.assertEqual(obj.confirm_extra, {"x": 3.0})
+        # The start that moves back behind a touch short of the candidate is
+        # held too: it is never further behind the candidate than the rail is
+        # long. On 15 mm it stays where the first back-off put it; on 17 mm it
+        # moves 1 mm of the 3 mm.
+        for high, back_off, travel in ((15.0, 15.0, 13.0), (17.0, 16.0, 14.0)):
+            with self.subTest(high=high):
+                obj, kin, state = self.machine("x", {"x": [6.0, 13.0, travel, travel]}, bounds=(0.0, high),
+                                               extras={"x": [{}, accelerating, steady, steady]})
+                kin.home(state.homing)
+                self.assertEqual(self.targets(obj), [[back_off, None, None], [travel, None, None],
+                                                     [travel, None, None], [5.0, None, None]])
+                self.assertEqual(obj.confirm_extra, {"x": 3.0})
+                self.assertEqual(state.notices, [])
+        # A later touch in the window of the candidate takes over as on any rail.
+        obj, kin, state = self.machine("x", {"x": [6.0, 12.0, 14.6, 13.0]}, bounds=(0.0, 15.0),
+                                       extras={"x": [{}, accelerating, accelerating, steady]})
+        kin.home(state.homing)
+        self.assertEqual(self.targets(obj)[:3], [[15.0, None, None], [12.0, None, None], [13.0, None, None]])
+        self.assertIs(obj.last["x"]["stop_confirmed"], True)
+
+    def test_candidate_that_crept_closer_through_lengthening_touches_is_reported(self):
+        # Each touch may stop 1.5 mm short of its back-off. Touches that
+        # lengthen the back-off become the candidate, so those windows add up:
+        # a stop found more than 1.5 mm nearer than the first trigger is said.
+        accelerating, steady = {"steady_before_trigger": False}, {"steady_before_trigger": True}
+
+        def run(script, extras):
+            obj, kin, state = self.machine("x", {"x": script}, extras={"x": extras})
+            kin.home(state.homing)
+            self.assertIs(obj.last["x"]["stop_confirmed"], True)
+            return len(state.notices)
+
+        self.assertEqual(run([150.0, 10.0, 13.0], [{}, accelerating, steady]), 0)
+        self.assertEqual(run([150.0, 9.9, 11.6], [{}, accelerating, steady]), 0)     # 0.1 + 1.4 mm
+        self.assertEqual(run([150.0, 9.0, 12.0], [{}, accelerating, steady]), 1)     # 1.0 + 1.0 mm
+        self.assertEqual(run([150.0, 8.5, 11.5], [{}, accelerating, steady]), 1)
+        self.assertEqual(run([150.0, 8.5, 11.5, 14.5, 17.5, 20.5], [{}] + [accelerating] * 4 + [steady]), 1)
+        # A touch that ran long (lost steps) takes nothing off the next one.
+        self.assertEqual(run([150.0, 11.0, 11.6], [{}, accelerating, steady]), 0)    # -1.0 + 1.4 mm
+        # After a short first touch the first travel is allowed on top.
+        self.assertEqual(run([5.0, 15.0, 11.5], [{}, accelerating, steady]), 0)
+        self.assertEqual(run([2.0, 10.5, 11.5], [{}, accelerating, steady]), 0)      # 1.5 + 1.5 <= 3.5
+        self.assertEqual(run([1.0, 9.5, 11.5], [{}, accelerating, steady]), 1)       # 1.5 + 1.5 > 2.5
+        obj, kin, state = self.machine("x", {"x": [150.0, 8.5, 11.5]},
+                                       extras={"x": [{}, accelerating, steady]})
+        kin.home(state.homing)
+        self.assertIn("Touches travelled 150.00/8.50/11.50 mm", state.notices[0])
+
+    def test_learned_extra_is_per_axis_and_lasts_until_restart(self):
+        accelerating, steady = {"steady_before_trigger": False}, {"steady_before_trigger": True}
+        obj, kin, state = self.machine("xy", {"x": [150.0, 10.0, 13.0], "y": [150.0, 10.0]},
+                                       extras={"x": [{}, accelerating, steady]})
+        kin.home(state.homing)
+        self.assertEqual(obj.confirm_extra, {"x": 3.0})
+        self.assertEqual(obj._confirm_distance("y", obj.rails_by_axis["y"]), 10.0)
+        self.assertIn([None, 10.0, None], self.targets(obj))
+        # Motors off (M84, a failed G28) is not a restart.
+        obj._cancel_pending_operations()
+        self.assertEqual(obj.confirm_extra, {"x": 3.0})
+
+    def test_cruise_blame_counts_from_the_longer_first_back_off(self):
+        # confirm_dist 50: the cruise threshold fires 30 mm into the first
+        # approach. The axis backs off 80 mm; 82 mm is no clear run-on.
+        for travel, suspended in ((82.0, set()), (83.01, {"x"})):
+            with self.subTest(travel=travel):
+                obj, kin, state = self.machine("x", {"x": [30.0, travel, 50.0]},
+                                               extras={"x": [CRUISE, {}, {}]},
+                                               options={"confirm_dist": "50"})
+                kin.home(state.homing)
+                self.assertEqual(self.targets(obj)[:2], [[80.0, None, None], [50.0, None, None]])
+                self.assertEqual(obj.cruise_suspended, suspended)
 
     def test_agreement_window_is_the_second_touch_tolerance(self):
         for travel, confirmed in ((10.0 - TOLERANCE, True), (10.0 + TOLERANCE, True),
@@ -525,6 +876,10 @@ class ConfirmHomeTests(unittest.TestCase):
         rail.info = rail.info._replace(speed=150.0)
         self.assertAlmostEqual(obj._start_of_move("x", rail), 11.25 + 6.0)
         self.assertAlmostEqual(obj._confirm_distance("x", rail), 11.25 + 6.0 + 1.5 + 2.0)
+        # What an earlier home added for this axis comes on top of that too.
+        obj.confirm_extra["x"] = 4.5
+        self.assertAlmostEqual(obj._confirm_distance("x", rail), 20.75 + 4.5)
+        del obj.confirm_extra["x"]
         # No cap: the live toolhead acceleration decides.
         obj.homing_accel = 0.0
         obj.toolhead.accel = 500.0
@@ -536,6 +891,9 @@ class ConfirmHomeTests(unittest.TestCase):
         obj.homing_accel, obj.toolhead.accel = 5000.0, 20000.0
         obj.min_home_dist["x"] = 25.0
         self.assertEqual(obj._confirm_distance("x", rail), 25.0)
+        obj.confirm_extra["x"] = 3.0
+        self.assertEqual(obj._confirm_distance("x", rail), 28.0)
+        del obj.confirm_extra["x"]
         obj.min_home_dist["x"] = 0.0
         obj.confirm_dist["x"] = 30.0
         self.assertEqual(obj._confirm_distance("x", rail), 30.0)
@@ -830,6 +1188,12 @@ class SteadyBeforeTriggerTests(unittest.TestCase):
         for after_start in (0.105, 0.125, 1.5):
             with self.subTest(after_start=after_start):
                 self.assertIs(self.steady(10.0 + after_start), True)
+
+    def test_steady_means_95_percent_of_the_speed_40_ms_before(self):
+        # 41 ms after the ramp the window 40 ms earlier still held about 92 %
+        # of the speed; 44 ms after it, about 97 %.
+        self.assertIs(self.steady(10.0 + 0.091), False)
+        self.assertIs(self.steady(10.0 + 0.094), True)
 
     def test_slow_coarse_steps_are_not_mistaken_for_a_ramp(self):
         # 21 mm/s with 0.0125 mm steps: 16 or 17 steps in a window, and 16/17 is under 95 %.

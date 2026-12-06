@@ -31,7 +31,7 @@ CRUISE = {"cruise_threshold_active": True, "cruise_threshold_g": 3.25,
 
 
 def rates(name, p_start=0.0, cruise=0.0, stray=0.0, accel=2000.0, zone=(1.0, 3.5), wind_up=None,
-          push=PUSH):
+          push=PUSH, stretch=0.0):
     """The false triggers of one machine.
 
     p_start: share of approaches that stop inside zone (mm of travel) while the
@@ -39,9 +39,11 @@ def rates(name, p_start=0.0, cruise=0.0, stray=0.0, accel=2000.0, zone=(1.0, 3.5
     stray: triggers per mm over the normal threshold, on any approach beyond zone.
     wind_up: mm of commanded travel (low, high) before a home that starts with
     the carriage resting on the stop triggers; the belts take it up.
+    stretch: mm of travel by which the steps turn steady later than the plugin
+    estimates from homing_accel (input shaping).
     """
     return types.SimpleNamespace(name=name, p_start=p_start, cruise=cruise, stray=stray,
-                                 accel=accel, zone=zone, wind_up=wind_up, push=push)
+                                 accel=accel, zone=zone, wind_up=wind_up, push=push, stretch=stretch)
 
 
 CLEAN = rates("clean")
@@ -49,12 +51,14 @@ LOGGED = rates("logged", p_start=0.15, cruise=2e-4)     # cruise: about 3 % of t
 LOGGED_STRAY = rates("logged, stray", p_start=0.15, cruise=2e-4, stray=2e-5)
 HOSTILE = rates("hostile", p_start=0.4, cruise=6e-4)
 HOSTILE_STRAY = rates("hostile, stray", p_start=0.4, cruise=6e-4, stray=2e-3)
-# 500 mm/s^2 ramps for 10 mm: start triggers reach further and the back-off grows to 16 mm.
+# 500 mm/s^2 ramps for 10 mm: start triggers reach further and the back-off grows to 17 mm.
 SLOW_RAMP = rates("slow ramp", p_start=0.15, cruise=2e-4, accel=500.0, zone=(1.0, 11.0))
 # A home that starts on the stop triggers late, with the belts wound up.
 WOUND = rates("wound up", p_start=0.15, cruise=2e-4, wind_up=(0.5, 6.0))
 # A slow sensor path: up to 1.9 mm commanded into the stop after contact, all of it lost.
 LOSSY = rates("lossy", p_start=0.15, cruise=2e-4, push=(1.0, 1.9))
+# Steady only from 11.5 mm of travel: a touch from the 10 mm back-off still accelerates.
+STRETCHED = rates("stretched", p_start=0.15, wind_up=(0.5, 6.0), stretch=4.0)
 
 
 class Carriage:
@@ -188,7 +192,8 @@ class Machine:
                                % (axis, limit))
         self.order.append(axis)
         # The step history: steady from 50 ms after the ramp of this machine.
-        steady = travel > SPEED * SPEED / (2.0 * self.rates.accel) + STEADY * SPEED
+        steady = (travel > SPEED * SPEED / (2.0 * self.rates.accel) + STEADY * SPEED
+                  + self.rates.stretch)
         self.log[axis].touches.append((travel, kind))
         self.log[axis].detail.append((push, steady))
         self.log[axis].cruise_live.append(cruise_live)
@@ -395,8 +400,9 @@ class ConfirmSimulationTests(unittest.TestCase):
                     self.assertGreater(stats.wrong, 0)
 
     def test_home_that_starts_resting_on_the_stop_is_confirmed(self):
-        # The first trigger comes up to 3 mm late, so the touch from the
-        # confirmation distance stops short by that much; repeated, it stops there again.
+        # The first trigger comes up to 6 mm late. The back-off goes that much
+        # further, so with the belts wound up the next touch stops short by
+        # that much; repeated, it stops there again.
         stats = self.simulate(WOUND, seed=8)
         self.assertEqual(stats.wrong, 0, stats.coincidences)
         self.assertLess(stats.errors, 0.005 * stats.homes)
@@ -404,6 +410,47 @@ class ConfirmSimulationTests(unittest.TestCase):
         self.assertGreater(stats.wound_short, 0)
         # The further back-off after a short first touch keeps those touches steady.
         self.assertEqual(stats.wound_early, 0)
+
+    def test_ramp_longer_than_estimated_is_learned_from_any_start(self):
+        # After every restart the first home of an axis finds the stop while
+        # the move still accelerates and has to lengthen its back-off: from
+        # mid-rail, and from resting on the stop with the belts wound up, where
+        # that touch is outside the window of the late first trigger.
+        machine = Machine(STRETCHED)
+        homes = errors = on_stop = learned = 0
+        for number in range(600):
+            machine.obj.confirm_extra.clear()    # as after a restart
+            error = machine.g28(random.Random(11 * 1000003 + number))
+            where = "stretched, G28 %d" % number
+            for axis, carriage in machine.carriages.items():
+                log = machine.log[axis]
+                if not log.touches:
+                    continue    # X failed before Y started
+                homes += 1
+                began_on_stop = log.start == carriage.stop
+                on_stop += began_on_stop
+                if error is not None and axis == machine.order[-1]:
+                    self.assertIn("%s stop not confirmed" % axis.upper(), error, where)
+                    # Never a home that began on the stop and only ever touched the stop.
+                    self.assertFalse(began_on_stop and all(kind == "stop" for _t, kind in log.touches),
+                                     "%s: %s %s" % (where, axis, log.touches))
+                    errors += 1
+                    continue
+                if error is None:
+                    # The accepted origin is the real stop.
+                    miss = abs(carriage.true - (carriage.stop - carriage.toward * 5.0))
+                    self.assertLessEqual(miss, TOLERANCE + PUSH[1], "%s: %s %s" % (where, axis, log.touches))
+                # Confirmed by a steady touch. The back-off grew for that, unless
+                # the home began so near the stop that the longer first back-off
+                # was enough; never when it began on the stop.
+                self.assertIs(log.detail[-1][1], True, where)
+                grew = machine.obj.confirm_extra.get(axis, 0.0) > 0.0
+                gap = abs(log.start - carriage.stop)
+                self.assertTrue(grew or 0.0 < gap < 10.0, "%s: %s %s" % (where, axis, log.touches))
+                learned += grew
+        self.assertGreater(on_stop, 0.03 * homes)
+        self.assertGreater(learned, 0.9 * homes)
+        self.assertLess(errors, 0.01 * homes)
 
     def test_steps_lost_against_the_stop_do_not_fail_the_confirmation(self):
         stats = self.simulate(LOSSY, seed=9)

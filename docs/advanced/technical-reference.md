@@ -281,23 +281,43 @@ least twice the confirmation distance plus 3 mm. It is pass 1 of its own
 session, runs on the normal threshold and adds one line to the history.
 
 A touch confirms when it is past the start of the move and its travel is
-within `-1.5 .. +1.5 mm + lost steps` of the back-off, or of an earlier touch
-from the same start that stopped short and was past the start of its move
-too. Lost steps are bounded by the `post_trigger_mm` of the touch that was
-backed off from, at most 1.5 mm. "Past the start of the move" comes from
+within `-1.5 .. +1.5 mm + lost steps` of the distance its start lies behind
+the candidate, or of an earlier touch from the same start that stopped short
+and was past the start of its move too. Lost steps are bounded by the
+`post_trigger_mm` of the touch it is compared with (the candidate, or that
+earlier touch), at most 1.5 mm. "Past the start of the move" comes from
 `steady_before_trigger` in the record: the commanded step rate 40 ms before
 the trigger sample was at least 95% of the rate at it, both taken over 10 ms
 of step history. Without step history the estimate `speed^2 / (2 *
 acceleration) + 40 ms * speed` of travel is used; it counts the Kalico rail
 acceleration and the per-axis limits of `limited_cartesian` and
 `limited_corexy`. The back-off is at least that estimate plus 10 ms of travel
-and 2 mm. A touch at the candidate with `steady_before_trigger` false adds
-30 ms of travel (at least 2 mm) to the back-off of that axis until restart.
-The first back-off of a home whose first touch travelled less than the
-confirmation distance is longer by that travel. The record of a confirmed
-home has `stop_confirmed`, `confirm_dist_mm` and `confirm_travels_mm` (every
-touch of that home). The printer status has `confirm_dist` and
-`cruise_suspended`.
+and 2 mm. The first back-off of a home whose first touch travelled less than
+the confirmation distance is longer by that travel, as far as the rail has
+room. A touch with `steady_before_trigger` false adds 30 ms of travel (at
+least 2 mm) to the back-off of that axis until restart, at most five times
+and never past the room behind the stop, when it is within the window of the
+candidate or, after such a longer first back-off, anywhere from the
+confirmation distance less 1.5 mm up to that back-off. Within the window that
+touch becomes the candidate. Short of it, it may be a false trigger: the
+candidate stays, the short touches of the old start are forgotten and the
+approaches start that much further back, so a place other than the candidate
+still takes two touches past the start of their move.
+
+The console notice is printed when a touch was not at the stop: a touch ran
+past its candidate; a short touch was not repeated by the touch that
+confirmed; the touch that lengthened the back-off short of the candidate is
+outside the window of the touch that confirmed it; or the stop was found
+closer than the first trigger by more than 1.5 mm, plus the first travel when
+that was below the confirmation distance (a home that began on its stop
+triggers late by up to that travel). Touches that lengthen the back-off and
+become the candidate count towards that distance. Two short touches that
+agree, with no other short touch from that start, the first touch as
+candidate and the stop within that distance, are logged as a home that began
+on its stop. The record of a
+confirmed home has `stop_confirmed`, `confirm_dist_mm` and
+`confirm_travels_mm` (every touch of that home). The printer status has
+`confirm_dist` and `cruise_suspended`.
 
 With a notch enabled, every armed packet is checked against the filter rate.
 For decoded batches, the packet period must be within 2%, and the interval
