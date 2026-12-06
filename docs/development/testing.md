@@ -124,9 +124,9 @@ skip a plot kind.
   candidate immediately. Only after qualification, the staged/saved threshold
   receives its margin once: 0.5 g, or up to 1.5 times the largest pre-contact
   reading when the weakest impact and sensor headroom allow. Trial thresholds
-  stay unchanged; the candidate plus 0.5 g must fit sensor headroom without
-  clamping, and metadata reports that the higher value was not tested by those
-  homes.
+  stay unchanged; the value without that raise (0.5 g, or less under the 80%
+  impact cap) must fit sensor headroom without clamping, and metadata reports
+  that the higher value was not tested by those homes.
 - Ordinary and Beta calibration have no total homing-attempt limit. Discovery
   and all ten validation checks can complete after more than 40 homes; the
   deprecated `calibration_max_attempts` option is consumed without numeric

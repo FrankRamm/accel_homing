@@ -188,13 +188,17 @@ class SavedThresholdCapTests(unittest.TestCase):
 
     def test_usual_margin_is_neither_reduced_nor_raised_despite_binary_rounding(self):
         # 0.7 + 0.1 is 0.7999999999999999; adding 0.5 g and subtracting it again gives 0.4999999999999999.
-        rig = Rig()
-        rig.calibrate(save=0, START_THRESHOLD=.7 + .1)
-        result = rig.workflow.last_result
-        self.assertNotEqual(result["threshold_margin_g"], .5)
-        self.assertAlmostEqual(result["threshold_margin_g"], .5, places=12)
-        self.assertEqual((result["threshold_margin_reduced"], result["threshold_margin_raised"]), (False, False))
-        self.assertFalse(any("weakest qualifying impact" in line for line in rig.output))
+        # 0.9999999999999999 saves 1.5 g, which is 0.5000000000000001 above it.
+        for start, margin in ((.7 + .1, 0.4999999999999999), (0.9999999999999999, 0.5000000000000001)):
+            with self.subTest(start=start):
+                rig = Rig()
+                rig.calibrate(save=0, START_THRESHOLD=start)
+                result = rig.workflow.last_result
+                self.assertEqual(result["threshold_margin_g"], margin)
+                self.assertEqual((result["threshold_margin_reduced"], result["threshold_margin_raised"]),
+                                 (False, False))
+                self.assertFalse(any("weakest qualifying impact" in line or "before contact, so the saved threshold"
+                                     in line for line in rig.output))
 
     def test_impacts_at_the_sensor_range_save_at_the_headroom_ceiling(self):
         rig = Rig()

@@ -134,10 +134,14 @@ class CruiseCalibrationTests(unittest.TestCase):
         lines = []
         obj.cmd_STATUS(types.SimpleNamespace(respond_info=lines.append))
         self.assertIn("accel_homing: cruise threshold X off (config), Y 2.5 g (model)", lines)
+        # describe_cruise_threshold() gives the same text for each axis of that line.
+        describe = obj.workflows.describe_cruise_threshold
+        self.assertEqual((describe("x"), describe("y")), ("off (config)", "2.5 g (model)"))
         obj.cruise_threshold_set = set()
         lines = []
         obj.cmd_STATUS(types.SimpleNamespace(respond_info=lines.append))
         self.assertIn("accel_homing: cruise threshold X off, Y 2.5 g (model)", lines)
+        self.assertEqual((describe("x"), describe("y")), ("off", "2.5 g (model)"))
 
     def test_mid_travel_spike_is_not_offered_and_the_normal_model_is_saved(self):
         rig = cruise_rig()
@@ -410,6 +414,8 @@ class SavedCruiseMarginTests(unittest.TestCase):
     OLD = {"cruise_threshold_g": 3.25, "cruise_threshold_calibration": {"worst_cruise_peak_g": 2.7}}
     THIN = ("saved 3.25 g is below the 4.05 g now required for the 2.7 g steady travel of its calibration")
     UNPROVEN = "saved 3 g has no usable record of the steady travel of its calibration"
+    NOTICE = ("accel_homing: X cruise threshold is off: %s. X homes with its 8 g threshold only. "
+              "Calibrate X again to look for a new cruise threshold.")
 
     def test_required_level_is_1_5_times_the_peak_and_at_least_one_g(self):
         floor = workflow_module.cruise_threshold_floor
@@ -469,11 +475,18 @@ class SavedCruiseMarginTests(unittest.TestCase):
             "check peaks are not a list": self.evidence(verification_cruise_peak_g=1.0),
             "null check peak": self.evidence(verification_cruise_peak_g=[1.0, None]),
             "text check peak": self.evidence(verification_cruise_peak_g=[1.0, "1.0"]),
+            # The model loader accepts these; math.isfinite() raises OverflowError on them.
+            "worst peak is an integer too large for a float": self.evidence(worst_cruise_peak_g=10 ** 400),
+            "check peak is an integer too large for a float":
+                self.evidence(verification_cruise_peak_g=[1.0, 10 ** 400]),
         }
         for name, edit in cases.items():
             with self.subTest(name):
                 workflow = self.loaded(edit).workflow
+                # The start-up advice names the ignored value here too.
+                self.assertEqual(self.logged.call_args_list, [mock.call(self.NOTICE % self.UNPROVEN)])
                 self.assertEqual(workflow.ordinary_cruise_threshold("x"), (0.0, "margin"))
+                self.assertEqual(workflow.cruise_threshold("x"), 0.0)
                 self.assertEqual(workflow.describe_cruise_threshold("x"),
                                  "off (%s; calibrate X again)" % self.UNPROVEN)
         # The model loader rejects non-finite numbers; the check does not rely on it.
@@ -504,20 +517,23 @@ class SavedCruiseMarginTests(unittest.TestCase):
         self.assertEqual(gentle.workflow.describe_cruise_threshold("x"), "off")
 
     def test_start_reports_an_ignored_value_once_as_advice(self):
-        message = ("accel_homing: X cruise threshold is off: %s. X homes with its 8 g threshold only. "
-                   "Calibrate X again to look for a new cruise threshold." % self.THIN)
-        # Without the interface warning list the advice goes to the log.
-        loaded = self.loaded(lambda saved: saved.update(self.OLD))
-        self.assertEqual(self.logged.call_args_list, [mock.call(message)])
-        # Klipper and Kalico show runtime warnings in the interface.
-        warnings = []
-        loaded.configfile.runtime_warning = warnings.append
-        with mock.patch("logging.warning") as logged:
-            loaded.workflow._validate_model_connection()
-        logged.assert_not_called()
-        self.assertEqual(warnings, [message])
-        self.assertEqual(loaded.workflow.stale_model_axes, {})
-        self.assertEqual(loaded.output, [])
+        # Thin margin, and a value whose evidence is gone: both are ignored, so both are reported.
+        for reason, edit in ((self.THIN, lambda saved: saved.update(self.OLD)),
+                             (self.UNPROVEN, lambda saved: saved.pop("cruise_threshold_calibration"))):
+            with self.subTest(reason=reason):
+                message = self.NOTICE % reason
+                # Without the interface warning list the advice goes to the log.
+                loaded = self.loaded(edit)
+                self.assertEqual(self.logged.call_args_list, [mock.call(message)])
+                # Klipper and Kalico show runtime warnings in the interface.
+                warnings = []
+                loaded.configfile.runtime_warning = warnings.append
+                with mock.patch("logging.warning") as logged:
+                    loaded.workflow._validate_model_connection()
+                logged.assert_not_called()
+                self.assertEqual(warnings, [message])
+                self.assertEqual(loaded.workflow.stale_model_axes, {})
+                self.assertEqual(loaded.output, [])
         for options, edit in (({}, None), ({"x_cruise_threshold": 0.0}, lambda saved: saved.update(self.OLD))):
             with self.subTest(options=options):
                 quiet, unexpected = self.loaded(edit, **options), []

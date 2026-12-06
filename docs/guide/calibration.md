@@ -212,10 +212,10 @@ Invalid/non-finite samples and acquisition/timing faults still abort. An
 unknown range prevents automatic noise-based
 selection; an explicit, otherwise valid `START_THRESHOLD` can still be used.
 Neither value is clamped downward to fit a limit. If the qualified candidate
-plus the 0.5 g margin described under
-[Saving and ordinary homing](#saving-and-ordinary-homing) exceeds that ceiling,
+plus the 0.5 g margin, after the 80% impact cap described under
+[Saving and ordinary homing](#saving-and-ordinary-homing), exceeds that ceiling,
 calibration aborts without staging a model, saving configuration or publishing
-its noise PNG. Only the raise above that margin for pre-contact readings stops
+its noise PNG. Only the raise above that value for pre-contact readings stops
 at the ceiling instead.
 Before arming, the derived raw trigger representation must be finite and
 positive. This validates numeric

@@ -292,8 +292,13 @@ class PreContactRaiseTests(unittest.TestCase):
                         else:
                             self.assertLessEqual(value, max(usual, 1.5 * worst + 1e-9))
                             self.assertLessEqual(value, max(tested, 0.8 * weakest))
-        with self.assertRaisesRegex(CommandError, "headroom"):
-            saved(12.5, 17.0, 9.0)
+        # The value without the raise must fit the 12.8 g ceiling: the tested value + 0.5 g after the
+        # weakest-impact cap, not before it. In all four cases the tested value + 0.5 g is above 12.8 g.
+        for weakest, worst in ((17.0, 9.0), (None, 9.0)):
+            with self.subTest(weakest=weakest), self.assertRaisesRegex(CommandError, "headroom"):
+                saved(12.5, weakest, worst)
+        self.assertEqual(saved(12.5, 16.0, 9.0), 12.8)
+        self.assertEqual(saved(12.4, 15.9, 3.0), 0.8 * 15.9)
         # A sensor without a known range has no ceiling of its own.
         workflow.owner.full_scale_g = None
         self.assertEqual(saved(11.0, 17.0, 10.5), 0.8 * 17.0)

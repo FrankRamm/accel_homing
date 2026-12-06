@@ -1201,7 +1201,11 @@ class AccelHomingWorkflows:
             if not isinstance(checks, list):
                 return None
             peaks.extend(checks)
-        if any(type(peak) not in (int, float) or not math.isfinite(peak) for peak in peaks):
+        try:
+            if any(type(peak) not in (int, float) or not math.isfinite(peak) for peak in peaks):
+                return None
+        except OverflowError:
+            # The model loader lets an integer too large for a float through; it is no reading.
             return None
         return max(peaks)
 

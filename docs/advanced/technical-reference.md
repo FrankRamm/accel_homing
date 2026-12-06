@@ -174,9 +174,10 @@ After qualification, the saved threshold is
 `min(max(candidate + 0.5, 1.5 * w), max(candidate, 0.8 * p))`, where `p` is
 the weakest impact peak and `w` the largest pre-contact reading (`noise_g` or
 `cruise_peak_g`) of the discovery and ten validation homes. A missing `w`
-drops its term; a missing `p` leaves the plain `candidate + 0.5`. The part
-above `candidate + 0.5` also stops at the sensor headroom ceiling;
-`candidate + 0.5` itself must fit it or calibration aborts. Metadata
+drops its term; a missing `p` leaves the plain `candidate + 0.5`. The raise
+for `w` also stops at the sensor headroom ceiling; the value without it,
+`min(candidate + 0.5, max(candidate, 0.8 * p))`, must fit that ceiling or
+calibration aborts. Metadata
 distinguishes the tested candidate from the saved value, which those homes
 did not test unless the margin was reduced to zero, and records the applied
 margin, whether it was reduced or raised, the weakest peak, the worst

@@ -187,9 +187,10 @@ normal model is still saved, without a cruise threshold, and the axis is left
 unhomed. Calibrate again; if it repeats, the axis has a vibration spot that
 does not show on every home.
 
-**What you see:** a warning at start, or `ACCEL_HOMING_STATUS` shows `cruise
-threshold X off (saved ... g is below the ... g now required for the ... g
-steady travel of its calibration; calibrate X again)`.
+**What you see:** a warning at start, `X cruise threshold is off: saved ... g
+is below the ... g now required for the ... g steady travel of its
+calibration`, or `ACCEL_HOMING_STATUS` shows `cruise threshold X off (saved
+... g is below the ... g now required ...; calibrate X again)`.
 
 The cruise threshold saved with the model has less than 1.5 times margin over
 the steady-travel vibration its calibration recorded, usually because an
