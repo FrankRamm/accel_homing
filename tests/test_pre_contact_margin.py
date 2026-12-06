@@ -45,7 +45,7 @@ class PreContactMarginTests(unittest.TestCase):
         self.assertAlmostEqual(margin["threshold_fraction"], 0.85)
         self.assertEqual(margin, json.loads(json.dumps(rig.workflow.last_result["pre_contact_margin"])))
         # The cruise threshold is still verified and saved.
-        self.assertEqual(metadata(rig)["cruise_threshold_g"], 2.5)
+        self.assertEqual(metadata(rig)["cruise_threshold_g"], 3.0)
 
     def test_steady_travel_tone_warns_with_the_speed_notch_remedy_and_full_step_frequency(self):
         rig = margin_rig(7.0, 7.0)

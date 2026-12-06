@@ -183,16 +183,23 @@ Every first-pass home records `cruise_peak_g`, the largest detector reading
 from cruise start (ramp plus 0.25 s) to 20 ms before the trigger batch, kept
 per batch on the trigger path. Ordinary calibration (not gentle, AUTO or Beta)
 takes the largest value `p` of the discovery and ten validation homes and
-offers the smallest grid value at least `max(1.2 * p, p + 0.1)` (never below
+offers the smallest grid value at least `max(1.5 * p, p + 0.1)` (never below
 1 g) as a cruise threshold if it is below 75% of the saved threshold. Five
 further midpoint homes at the tested threshold must each be plausible, use the
-cruise threshold and keep the eleven-to-fifteen-home spread at most 2 mm; they
+cruise threshold, record a `cruise_peak_g` that the candidate clears by the
+same rule and keep the eleven-to-fifteen-home spread at most 2 mm; they
 stay outside the qualification window, whose attempt and record checks account
-for them explicitly. Only then is `cruise_threshold_g` saved in the metadata.
+for them explicitly. Only then is `cruise_threshold_g` saved in the metadata,
+with the eleven peaks and the check-home peaks
+(`verification_cruise_peak_g`) in `cruise_threshold_calibration`.
 A failed check drops it, releases no home, leaves the axis unhomed (an early
 home is reversed first) and still saves the qualified threshold. Ordinary
 homing uses a saved value only while its model's generated threshold is in
-force; an explicit cruise option, including 0, takes precedence.
+force and only if the saved `worst_cruise_peak_g` and check-home peaks are
+finite and the value satisfies that rule for the largest of them. Otherwise
+the value is ignored (source `margin`), with one runtime warning at start; a
+model saved with the earlier 1.2 factor is judged the same way. An explicit
+cruise option, including 0, takes precedence and is not checked.
 
 Premature impacts reverse recorded signed **start-to-halt** command travel,
 not merely trigger travel; the workflow then settles, increases the candidate

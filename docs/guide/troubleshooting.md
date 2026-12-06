@@ -169,6 +169,25 @@ the normal threshold fired on the start-up jolt. The cruise value was not the
 cause. The normal model is still saved and the axis is left unhomed. Lower
 `homing_accel` and calibrate again.
 
+**What you see:** `cruise threshold dropped: steady travel read ... g on this
+home, which needs a cruise threshold of at least ... g`.
+
+A cruise check home vibrated more during steady travel than the eleven homes
+the candidate came from, so the candidate no longer has 1.5 times margin. The
+normal model is still saved, without a cruise threshold, and the axis is left
+unhomed. Calibrate again; if it repeats, the axis has a vibration spot that
+does not show on every home.
+
+**What you see:** a warning at start, or `ACCEL_HOMING_STATUS` shows `cruise
+threshold X off (saved ... g is below the ... g now required for the ... g
+steady travel of its calibration; calibrate X again)`.
+
+The cruise threshold saved with the model has less than 1.5 times margin over
+the steady-travel vibration its calibration recorded, usually because an
+earlier version saved it with 1.2 times. It is ignored, so a mid-travel
+vibration peak cannot trigger it; the axis homes with its normal threshold.
+Calibrate the axis again to look for a new one.
+
 **What you see:** calibration stops with `this is spread rejection 3 in this
 run`.
 

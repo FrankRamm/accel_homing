@@ -209,6 +209,13 @@ Every first-pass home reports that vibration as `cruise_peak_g` (status line:
 `cruise peak ... g`). `ACCEL_HOMING_STATUS` shows the active cruise threshold
 and its source.
 
+A saved value is used only with 1.5 times margin over the steady travel that
+its calibration recorded. One saved by an earlier version without that margin
+is ignored: Klipper shows a warning at start and `ACCEL_HOMING_STATUS` shows
+`off (saved ... g is below the ... g now required for the ... g steady travel
+of its calibration; calibrate X again)`. The axis homes with its normal
+threshold until it is calibrated again.
+
 A manual value replaces the saved one, and 0 turns it off:
 
 ```ini
@@ -218,9 +225,10 @@ x_cruise_threshold: 3.0
 
 Choose a value above the vibration the axis shows while travelling and below
 its normal threshold; the largest `cruise_peak_g` of several homes is the level
-to stay above. A value at or above the axis threshold has no effect.
+to stay above, and calibration keeps 1.5 times that level. A manual value is
+not checked. A value at or above the axis threshold has no effect.
 
-Without a manual value or a saved one it is off. It applies to the first pass
+Without a manual value or a usable saved one it is off. It applies to the first pass
 of ordinary G28 and to the TEST, ACCURACY and TROUBLESHOOT workflows. The
 saved value applies only while its model's calibrated threshold is in force,
 not with a manual or temporary threshold. Calibration homes (except its own

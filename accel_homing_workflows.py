@@ -92,11 +92,14 @@ TRAVEL_EXCESS_NOTICE_MM = 0.5
 UNKNOWN_RANGE_MAX_CANDIDATE_G = 16.0
 # Cruise threshold: steady-travel peak of the qualified homes plus this margin,
 # offered only below this share of the saved threshold, then tested by more homes.
-CRUISE_PEAK_MARGIN_FACTOR = 1.2
+# A saved value without this margin over the peaks of its calibration is not used.
+CRUISE_PEAK_MARGIN_FACTOR = 1.5
 CRUISE_PEAK_MARGIN_G = 0.1
 CRUISE_MIN_THRESHOLD_G = 1.0
 CRUISE_MAX_THRESHOLD_FRACTION = 0.75
 CRUISE_VERIFICATION_HOMES = 5
+# Float slack, so a saved cruise threshold exactly at the required level still counts.
+CRUISE_MARGIN_TOLERANCE_G = 1e-9
 # Calibration warns when a pre-contact reading reaches this share of the saved threshold.
 PRE_CONTACT_WARNING_FRACTION = 0.8
 SIMPLE_CALIBRATION = "impact20_mapped_axis_v1"
@@ -113,6 +116,13 @@ NOISE_DURATION = 1.0
 
 _TROUBLESHOOT_MODULE = None
 _EXPERIMENT_MODULE = None
+
+
+def cruise_threshold_floor(peak):
+    """Lowest cruise threshold with the required margin over a steady-travel peak; exact decimal."""
+    peak = Decimal(str(peak))
+    return max(Decimal(str(CRUISE_MIN_THRESHOLD_G)), Decimal(str(CRUISE_PEAK_MARGIN_FACTOR)) * peak,
+               peak + Decimal(str(CRUISE_PEAK_MARGIN_G)))
 
 
 class _HomingCurrentAxis(str):
@@ -845,6 +855,7 @@ class AccelHomingWorkflows:
                                     "(saved %r, current %r); recalibrate before homing this axis",
                                     axis.upper(), key, saved.get(key), value)
                     break
+        self._cruise_margin_notice()
 
     def _snapshot(self):
         return (tuple(self.owner.toolhead.get_position()),
@@ -1172,8 +1183,28 @@ class AccelHomingWorkflows:
     def note_manual_threshold(self, axis, threshold):
         self.temporary_manual_thresholds[axis] = threshold
 
+    @staticmethod
+    def _cruise_evidence_peak(metadata):
+        """Largest steady-travel peak a saved cruise threshold was calibrated against; None if unusable."""
+        evidence = metadata.get("cruise_threshold_calibration")
+        if not isinstance(evidence, dict):
+            return None
+        peaks = [evidence.get("worst_cruise_peak_g")]
+        if "verification_cruise_peak_g" in evidence:
+            checks = evidence["verification_cruise_peak_g"]
+            if not isinstance(checks, list):
+                return None
+            peaks.extend(checks)
+        if any(type(peak) not in (int, float) or not math.isfinite(peak) for peak in peaks):
+            return None
+        return max(peaks)
+
     def ordinary_cruise_threshold(self, axis):
-        """Cruise threshold of an ordinary home and its source: "config", "model" or None."""
+        """Cruise threshold of an ordinary home and its source: "config", "model", "margin" or None.
+
+        "margin" is a saved value that is not used (0): its saved evidence does
+        not prove the margin over steady travel that calibration requires now.
+        """
         if self.gentle_homing:
             return 0.0, None
         if axis in self.owner.cruise_threshold_set:
@@ -1186,7 +1217,50 @@ class AccelHomingWorkflows:
                 or self.owner.threshold_g[axis] != model.thresholds[axis]
                 or model.metadata[axis].get("cruise_threshold_g") is None):
             return 0.0, None
-        return model.metadata[axis]["cruise_threshold_g"], "model"
+        value, peak = model.metadata[axis]["cruise_threshold_g"], self._cruise_evidence_peak(model.metadata[axis])
+        # A value saved under an earlier, thinner rule, or without its evidence, is not used.
+        if peak is None or not value >= float(cruise_threshold_floor(peak)) - CRUISE_MARGIN_TOLERANCE_G:
+            return 0.0, "margin"
+        return value, "model"
+
+    def _cruise_margin_reason(self, axis):
+        """Why the saved cruise threshold of this axis is not used; only for source "margin"."""
+        metadata = self.model.metadata[axis]
+        value, peak = metadata["cruise_threshold_g"], self._cruise_evidence_peak(metadata)
+        if peak is None:
+            return "saved %.12g g has no usable record of the steady travel of its calibration" % value
+        return ("saved %.12g g is below the %.6g g now required for the %.6g g steady travel of its "
+                "calibration" % (value, float(cruise_threshold_floor(peak)), peak))
+
+    def describe_cruise_threshold(self, axis):
+        """Text for one axis of the ACCEL_HOMING_STATUS cruise threshold line."""
+        value, source = self.ordinary_cruise_threshold(axis)
+        if value:
+            return "%.12g g (%s)" % (value, source)
+        if source == "config":
+            return "off (config)"
+        if source != "margin":
+            return "off"
+        return "off (%s; calibrate %s again)" % (self._cruise_margin_reason(axis), axis.upper())
+
+    def _cruise_margin_notice(self):
+        """Start-up advice, never an error: a saved cruise threshold without margin is not used."""
+        try:
+            warn = getattr(self.printer.lookup_object("configfile", None), "runtime_warning", None)
+            for axis in sorted(self.model.thresholds):
+                if (self.model.metadata[axis].get("cruise_threshold_g") is None
+                        or self.ordinary_cruise_threshold(axis)[1] != "margin"):
+                    continue
+                msg = ("accel_homing: %s cruise threshold is off: %s. %s homes with its %.12g g threshold "
+                       "only. Calibrate %s again to look for a new cruise threshold."
+                       % (axis.upper(), self._cruise_margin_reason(axis), axis.upper(),
+                          self.owner.threshold_g[axis], axis.upper()))
+                if callable(warn):
+                    warn(msg)
+                else:
+                    logging.warning(msg)
+        except Exception:
+            logging.exception("accel_homing: cruise threshold margin notice failed")
 
     def cruise_threshold(self, axis):
         """Cruise threshold for the next first-pass home of this axis; 0 when none applies."""
@@ -2997,17 +3071,15 @@ class AccelHomingWorkflows:
         # The calibration grid, below its start too, never under CRUISE_MIN_THRESHOLD_G;
         # exact decimal arithmetic as for the noise-selected start.
         start, step = Decimal(str(session["start_threshold_g"])), Decimal(str(session["threshold_step_g"]))
-        peak = Decimal(str(worst))
-        required = max(Decimal(str(CRUISE_MIN_THRESHOLD_G)), Decimal(str(CRUISE_PEAK_MARGIN_FACTOR)) * peak,
-                       peak + Decimal(str(CRUISE_PEAK_MARGIN_G)))
-        candidate = float(start + math.ceil((required - start) / step) * step)
+        candidate = float(start + math.ceil((cruise_threshold_floor(worst) - start) / step) * step)
         threshold = self._calibration_saved_threshold(session["candidate"], self._weakest_impact_peak(qualified))
         evidence = session["cruise_threshold_calibration"] = {
             "result": None, "reason": None, "cruise_peak_g": peaks, "worst_cruise_peak_g": worst,
             "candidate_g": candidate, "margin_factor": CRUISE_PEAK_MARGIN_FACTOR,
             "margin_g": CRUISE_PEAK_MARGIN_G, "max_threshold_fraction": CRUISE_MAX_THRESHOLD_FRACTION,
             "threshold_g": threshold, "verification_homes_required": CRUISE_VERIFICATION_HOMES,
-            "verification_homes": 0, "min_commanded_travel_mm": None, "max_commanded_travel_mm": None}
+            "verification_homes": 0, "verification_cruise_peak_g": [],
+            "min_commanded_travel_mm": None, "max_commanded_travel_mm": None}
         if not candidate < CRUISE_MAX_THRESHOLD_FRACTION * threshold:
             evidence.update(result="not_offered", reason="candidate not below %.0f%% of the threshold"
                             % (CRUISE_MAX_THRESHOLD_FRACTION * 100.0))
@@ -3017,7 +3089,7 @@ class AccelHomingWorkflows:
                                      threshold, CRUISE_MAX_THRESHOLD_FRACTION * threshold))
             return
         self._validate_calibration_threshold(candidate, "cruise threshold candidate")
-        checks = []
+        checks, check_peaks = [], evidence["verification_cruise_peak_g"]
         verification = session["cruise_verification"] = {"threshold_g": candidate, "active": True,
                                                          "records": checks, "result": None}
         self._info("%s cruise threshold candidate %.6g g (steady travel peaked at %.6g g); %d more centered "
@@ -3035,6 +3107,8 @@ class AccelHomingWorkflows:
                 if quality == "fatal":
                     raise self._error(reason + "; calibration aborted during the cruise threshold check")
                 checks.append(record)
+                peak = record.get("cruise_peak_g")
+                check_peaks.append(peak if type(peak) in (int, float) and math.isfinite(peak) else None)
                 spread = None
                 if quality == "early" and record.get("cruise_threshold_active") is not True:
                     failure = ("start-up trigger at %.3f mm on the normal %.6g g threshold, before the cruise "
@@ -3049,9 +3123,16 @@ class AccelHomingWorkflows:
                     failure = "the cruise threshold never became active"
                 else:
                     spread = self._repeatability_spread(qualified + checks)
+                    # The candidate needs the same margin over this home as over the first eleven.
+                    needed = None if check_peaks[-1] is None else cruise_threshold_floor(check_peaks[-1])
                     if spread > CALIBRATION_REPEATABILITY_MM:
                         failure = ("commanded travel spread %s mm over the ten checks and this home "
                                    "exceeds %.2f mm" % (spread, CALIBRATION_REPEATABILITY_MM))
+                    elif needed is None:
+                        failure = "steady travel was not measured on this home"
+                    elif needed > Decimal(str(candidate)):
+                        failure = ("steady travel read %.6g g on this home, which needs a cruise threshold "
+                                   "of at least %.6g g" % (check_peaks[-1], float(needed)))
                 self._info("%s cruise check %d/%d at %.6g g: %s; commanded travel %.3f mm%s" % (
                     axis.upper(), len(checks), CRUISE_VERIFICATION_HOMES, candidate,
                     "passed" if failure is None else "failed (%s)" % failure,

@@ -13,7 +13,7 @@ from test_beta_calibration import BetaRig
 from test_calibration_config import NativeShape
 from test_cruise_threshold import CruisePlanTests
 from test_gentle_auto_workflow import GentleAutoRig
-from test_workflows import AccelHomingModel, Config, GCmd, Rig
+from test_workflows import AccelHomingModel, Config, GCmd, Rig, workflow_module
 
 SECTION = "accel_homing_model default"
 MODEL = {"cruise_peak_g": 2.0, "impact_peak_g": 20.0}
@@ -57,27 +57,28 @@ class CruiseCalibrationTests(unittest.TestCase):
         rig = cruise_rig({}, {}, {}, {}, {})
         release = self.calibrate(rig)
         self.assertEqual([call["threshold"] for call in rig.home_calls], [7.5] * 16)
-        # Grid 7.5 - n * 0.25 down to the first value >= max(1.2 * 2.0, 2.0 + 0.1).
-        self.assertEqual(rig.seen, [0.0] * 11 + [2.5] * 5)
+        # Grid 7.5 - n * 0.25 down to the first value >= max(1.5 * 2.0, 2.0 + 0.1).
+        self.assertEqual(rig.seen, [0.0] * 11 + [3.0] * 5)
         result, saved = rig.workflow.last_result, metadata(rig)
         self.assertEqual(result["result"], "calibrated")
         self.assertEqual(result["saved_threshold_g"], 8.0)
-        self.assertEqual(result["cruise_threshold_g"], 2.5)
-        self.assertEqual(saved["cruise_threshold_g"], 2.5)
+        self.assertEqual(result["cruise_threshold_g"], 3.0)
+        self.assertEqual(saved["cruise_threshold_g"], 3.0)
         evidence = saved["cruise_threshold_calibration"]
         self.assertEqual(evidence, dict(result["cruise_threshold_calibration"]))
         self.assertEqual((evidence["result"], evidence["worst_cruise_peak_g"], evidence["candidate_g"]),
-                         ("verified", 2.0, 2.5))
+                         ("verified", 2.0, 3.0))
         self.assertEqual((evidence["margin_factor"], evidence["margin_g"], evidence["max_threshold_fraction"]),
-                         (1.2, 0.1, 0.75))
+                         (1.5, 0.1, 0.75))
+        self.assertEqual(evidence["verification_cruise_peak_g"], [1.0] * 5)
         self.assertEqual((evidence["verification_homes"], evidence["min_commanded_travel_mm"],
                           evidence["max_commanded_travel_mm"]), (5, 150.0, 150.0))
         self.assertEqual(len(saved["onset_g"]), 10)
         self.assertEqual(release.call_count, 1)
         self.assertIs(release.call_args[0][1], rig.owner.last["x"])
         self.assertIn("x", rig.toolhead.kin.get_status(0)["homed_axes"])
-        self.assertTrue(any("cruise check 5/5 at 2.5 g: passed" in line for line in rig.output))
-        self.assertTrue(any("cruise threshold 2.5 g passed 5 homes" in line for line in rig.output))
+        self.assertTrue(any("cruise check 5/5 at 3 g: passed" in line for line in rig.output))
+        self.assertTrue(any("cruise threshold 3 g passed 5 homes" in line for line in rig.output))
         self.assertEqual(rig.owner.threshold_g, {"x": 8.0, "y": 9.0})
 
     def test_saved_value_is_used_by_later_ordinary_homes_and_explicit_config_overrides_it(self):
@@ -85,12 +86,12 @@ class CruiseCalibrationTests(unittest.TestCase):
         self.calibrate(rig)
         loaded = reload(rig)
         self.assertEqual(loaded.workflow.stale_model_axes, {})
-        self.assertEqual(loaded.workflow.ordinary_cruise_threshold("x"), (2.5, "model"))
-        self.assertEqual(loaded.workflow.cruise_threshold("x"), 2.5)
+        self.assertEqual(loaded.workflow.ordinary_cruise_threshold("x"), (3.0, "model"))
+        self.assertEqual(loaded.workflow.cruise_threshold("x"), 3.0)
         self.assertEqual(loaded.workflow.ordinary_cruise_threshold("y"), (0.0, None))
         for options, expected in (({"x_cruise_threshold": 0.0}, (0.0, "config")),
-                                  ({"cruise_threshold": 3.0}, (3.0, "config")),
-                                  ({"cruise_threshold": 3.0, "x_cruise_threshold": 0.0}, (0.0, "config"))):
+                                  ({"cruise_threshold": 3.5}, (3.5, "config")),
+                                  ({"cruise_threshold": 3.5, "x_cruise_threshold": 0.0}, (0.0, "config"))):
             with self.subTest(options=options):
                 self.assertEqual(reload(rig, **options).workflow.ordinary_cruise_threshold("x"), expected)
         # A manual or temporary threshold, or a stale model, never uses the saved cruise value.
@@ -107,7 +108,8 @@ class CruiseCalibrationTests(unittest.TestCase):
     def test_ordinary_home_arms_the_model_value_and_calibration_ignores_it(self):
         plan = CruisePlanTests()
         model = types.SimpleNamespace(thresholds={"x": 8.0}, metadata={"x": {
-            "cruise_threshold_g": 2.5, "polarity_policy": "absolute_after_reference_subtraction_v1"}})
+            "cruise_threshold_g": 2.5, "cruise_threshold_calibration": {"worst_cruise_peak_g": 1.5},
+            "polarity_policy": "absolute_after_reference_subtraction_v1"}})
         for options, session, expected in (({}, None, 2.5), ({"x_cruise_threshold": 0.0}, None, None),
                                            ({"x_cruise_threshold": 3.0}, None, 3.0),
                                            ({}, {"mode": "calibration", "state": "running"}, None)):
@@ -126,8 +128,8 @@ class CruiseCalibrationTests(unittest.TestCase):
 
     def test_status_shows_the_active_cruise_threshold_and_its_source(self):
         obj = make_homing(options={"x_cruise_threshold": 0.0})
-        obj.workflows.model = types.SimpleNamespace(thresholds={"y": 8.0},
-                                                    metadata={"y": {"cruise_threshold_g": 2.5}})
+        obj.workflows.model = types.SimpleNamespace(thresholds={"y": 8.0}, metadata={"y": {
+            "cruise_threshold_g": 2.5, "cruise_threshold_calibration": {"worst_cruise_peak_g": 1.5}}})
         obj.workflows.manual_axes = {"x"}
         lines = []
         obj.cmd_STATUS(types.SimpleNamespace(respond_info=lines.append))
@@ -147,15 +149,15 @@ class CruiseCalibrationTests(unittest.TestCase):
         self.assertNotIn("cruise_threshold_g", saved)
         evidence = saved["cruise_threshold_calibration"]
         self.assertEqual((evidence["result"], evidence["worst_cruise_peak_g"], evidence["candidate_g"],
-                          evidence["verification_homes"]), ("not_offered", 7.96, 9.75, 0))
+                          evidence["verification_homes"]), ("not_offered", 7.96, 12.0, 0))
         self.assertIsNone(rig.workflow.last_result["cruise_threshold_g"])
         self.assertTrue(any("cruise threshold not offered: steady travel peaked at 7.96 g, so the candidate "
-                            "9.75 g is not below 75% of the 8 g threshold (6 g)" in line for line in rig.output))
+                            "12 g is not below 75% of the 8 g threshold (6 g)" in line for line in rig.output))
         self.assertIn("x", rig.toolhead.kin.get_status(0)["homed_axes"])
 
     def test_candidate_must_stay_below_three_quarters_of_the_saved_threshold(self):
         # 8 g saved: 6 g is not offered, 5.75 g is.
-        for peak, homes in ((4.9, 11), (4.75, 16)):
+        for peak, homes in ((4.0, 11), (3.8, 16)):
             with self.subTest(peak=peak):
                 rig = cruise_rig(*([{}] * 5))
                 for result in list(rig.home_results)[:11]:
@@ -166,15 +168,16 @@ class CruiseCalibrationTests(unittest.TestCase):
                                  6.0 if homes == 11 else 5.75)
 
     def test_candidate_lies_on_the_calibration_grid_and_never_below_one_g(self):
-        for start, step, peak, expected in ((7.5, .25, 2.0, 2.5), (7.3, .25, 2.0, 2.55), (7.5, .3, 2.0, 2.4),
-                                            (7.5, .25, 0.05, 1.0), (7.5, .25, 0.5, 1.0), (1.0, .25, 2.0, 2.5)):
+        for start, step, peak, expected in ((7.5, .25, 2.0, 3.0), (7.3, .25, 2.0, 3.05), (7.5, .3, 2.1, 3.3),
+                                            (7.5, .25, 0.05, 1.0), (7.5, .25, 0.5, 1.0), (1.0, .25, 2.0, 3.0)):
             with self.subTest(start=start, step=step, peak=peak):
-                rig = cruise_rig(*([{}] * 5), start=start, calibration_step=step)
+                rig = cruise_rig(*([{"cruise_peak_g": peak}] * 5), start=start, calibration_step=step)
                 for result in list(rig.home_results)[:11]:
                     result["cruise_peak_g"] = peak
                 with mock.patch.object(rig.workflow, "_calibration_saved_threshold", return_value=8.0):
                     self.calibrate(rig)
-                self.assertEqual(metadata(rig)["cruise_threshold_calibration"]["candidate_g"], expected)
+                evidence = metadata(rig)["cruise_threshold_calibration"]
+                self.assertEqual((evidence["candidate_g"], evidence["result"]), (expected, "verified"))
 
     def test_missing_measurement_saves_exactly_the_normal_model(self):
         for missing in (None, float("nan"), "2.0"):
@@ -193,7 +196,7 @@ class CruiseCalibrationTests(unittest.TestCase):
 
     def assert_dropped(self, rig, homes, reason):
         self.assertEqual(len(rig.home_calls), homes)
-        self.assertEqual(rig.seen, [0.0] * 11 + [2.5] * (homes - 11))
+        self.assertEqual(rig.seen, [0.0] * 11 + [3.0] * (homes - 11))
         result, saved = rig.workflow.last_result, metadata(rig)
         self.assertEqual(result["result"], "calibrated")
         self.assertEqual(float(rig.configfile.saved[(SECTION, "x_threshold")]), 8.0)
@@ -239,7 +242,7 @@ class CruiseCalibrationTests(unittest.TestCase):
         release.assert_not_called()
         self.assertEqual(len(rig.toolhead.moves), moves[-1] + 1)
         self.assertEqual(rig.toolhead.moves[-1][0], [1.069, None, None])
-        self.assertTrue(any("X cruise check 1/5 at 2.5 g: failed (" + reason + ")" in line for line in rig.output))
+        self.assertTrue(any("X cruise check 1/5 at 3 g: failed (" + reason + ")" in line for line in rig.output))
         self.assertTrue(any("X cruise threshold dropped: " + reason + ". The early home was reversed" in line
                             for line in rig.output))
         self.assertFalse(any("early trigger at 1.069" in line for line in rig.output))
@@ -257,6 +260,35 @@ class CruiseCalibrationTests(unittest.TestCase):
                 release.assert_not_called()
                 self.assertEqual(len(rig.toolhead.moves), moves[-1])
                 self.assertTrue(any("X is left unhomed where that home stopped" in line for line in rig.output))
+
+    def test_check_home_needs_the_same_margin_over_its_own_steady_travel(self):
+        # Candidate 3 g: a check home may read up to 2 g (1.5 x 2 = 3), not 2.1 g (3.15).
+        rig = cruise_rig({}, {"cruise_peak_g": 2.0}, {"cruise_peak_g": 2.1})
+        moves = []
+        rig.on_home = lambda axis: (rig.seen.append(rig.workflow.cruise_threshold(axis)),
+                                    moves.append(len(rig.toolhead.moves)))
+        release = self.calibrate(rig)
+        reason = "steady travel read 2.1 g on this home, which needs a cruise threshold of at least 3.15 g"
+        self.assert_dropped(rig, 14, reason)
+        evidence = metadata(rig)["cruise_threshold_calibration"]
+        self.assertEqual(evidence["reason"], reason)
+        self.assertEqual(evidence["verification_cruise_peak_g"], [1.0, 2.0, 2.1])
+        release.assert_not_called()
+        self.assertEqual(len(rig.toolhead.moves), moves[-1])
+        self.assertTrue(any("X cruise check 2/5 at 3 g: passed" in line for line in rig.output))
+        self.assertTrue(any("X cruise check 3/5 at 3 g: failed (" + reason + ")" in line for line in rig.output))
+        self.assertTrue(any("X is left unhomed where that home stopped" in line for line in rig.output))
+
+    def test_check_home_without_a_steady_travel_reading_fails(self):
+        for missing in (None, float("nan"), "1.0", True):
+            with self.subTest(missing=missing):
+                rig = cruise_rig({}, {"cruise_peak_g": missing})
+                release = self.calibrate(rig)
+                self.assert_dropped(rig, 13, "steady travel was not measured on this home")
+                # Saved as JSON without NaN: an unusable reading is recorded as null.
+                self.assertEqual(metadata(rig)["cruise_threshold_calibration"]["verification_cruise_peak_g"],
+                                 [1.0, None])
+                release.assert_not_called()
 
     def test_fatal_fault_or_cancel_during_checks_aborts_without_saving(self):
         for fault in ("sensor", "implausible", "cancel"):
@@ -317,7 +349,7 @@ class CruiseCalibrationTests(unittest.TestCase):
         rig = cruise_rig({}, {}, {}, {}, {})
         self.calibrate(rig)
         loaded = reload(rig)
-        self.assertEqual(loaded.workflow.ordinary_cruise_threshold("x"), (2.5, "model"))
+        self.assertEqual(loaded.workflow.ordinary_cruise_threshold("x"), (3.0, "model"))
         loaded.owner.cruise_threshold_set, loaded.owner.cruise_threshold_g = set(), {"x": 0.0, "y": 0.0}
         loaded.home_results.extend([dict(MODEL, cruise_peak_g=7.96)] * 11)
         loaded.calibrate(save=0, START_THRESHOLD=7.5)
@@ -346,7 +378,7 @@ class CruiseCalibrationTests(unittest.TestCase):
                     AccelHomingModel(Config(rig, saved, name=SECTION))
 
     def test_accuracy_recovery_rederives_or_drops_the_cruise_threshold(self):
-        for peak, homes, expected in ((1.0, 17, 1.25), (2.5, 12, None)):
+        for peak, homes, expected in ((1.0, 17, 1.5), (2.5, 12, None)):
             with self.subTest(peak=peak), tempfile.TemporaryDirectory() as directory:
                 rig = RecoveryRig({"charts_directory": directory})
                 rig.owner.threshold_g["x"] = 2.25
@@ -364,6 +396,141 @@ class CruiseCalibrationTests(unittest.TestCase):
                 self.assertEqual(saved["cruise_threshold_calibration"]["result"],
                                  "verified" if expected else "not_offered")
                 self.assertEqual(rig.scripts.count("SAVE_CONFIG"), 1)
+
+
+class SavedCruiseMarginTests(unittest.TestCase):
+    """A saved cruise threshold is used only when its saved evidence proves the current margin."""
+    # Calibrated on the eleven-home worst peak with the earlier 1.2 x rule, no per-home peaks.
+    OLD = {"cruise_threshold_g": 3.25, "cruise_threshold_calibration": {"worst_cruise_peak_g": 2.7}}
+    THIN = ("saved 3.25 g is below the 4.05 g now required for the 2.7 g steady travel of its calibration")
+    UNPROVEN = "saved 3 g has no usable record of the steady travel of its calibration"
+
+    def test_required_level_is_1_5_times_the_peak_and_at_least_one_g(self):
+        floor = workflow_module.cruise_threshold_floor
+        self.assertEqual([float(floor(peak)) for peak in (0.05, 0.5, 0.7, 2.0, 2.7, 7.96)],
+                         [1.0, 1.0, 1.05, 3.0, 4.05, 11.94])
+
+    def loaded(self, edit=None, **options):
+        """Calibrate (worst peak 2 g, cruise threshold 3 g), optionally edit the saved metadata, reload."""
+        rig = cruise_rig({}, {}, {}, {}, {})
+        rig.calibrate(save=0, START_THRESHOLD=rig.start)
+        if edit is not None:
+            saved = metadata(rig)
+            edit(saved)
+            rig.configfile.saved[(SECTION, "x_metadata")] = json.dumps(saved)
+        with mock.patch("logging.warning") as self.logged:
+            return reload(rig, **options)
+
+    def evidence(self, **changes):
+        return lambda saved: saved["cruise_threshold_calibration"].update(changes)
+
+    def test_value_at_or_above_the_required_level_is_used(self):
+        workflow = self.loaded().workflow
+        self.assertEqual(workflow.ordinary_cruise_threshold("x"), (3.0, "model"))
+        self.assertEqual(workflow.describe_cruise_threshold("x"), "3 g (model)")
+        # A model saved before the per-home peaks were recorded is judged on its worst peak alone.
+        old = self.loaded(lambda saved: saved["cruise_threshold_calibration"].pop("verification_cruise_peak_g"))
+        self.assertEqual(old.workflow.ordinary_cruise_threshold("x"), (3.0, "model"))
+        # 2.3 * 1.5 is 3.4499999999999997 in binary floating point: exactly at the level still passes.
+        exact = self.loaded(lambda saved: saved.update(
+            cruise_threshold_g=2.3 * 1.5, cruise_threshold_calibration={"worst_cruise_peak_g": 2.3}))
+        self.assertEqual(exact.workflow.ordinary_cruise_threshold("x"), (2.3 * 1.5, "model"))
+        self.assertLess(2.3 * 1.5, 3.45)
+
+    def test_value_without_the_margin_is_not_used(self):
+        cases = {
+            "worst peak of the eleven homes": lambda saved: saved.update(self.OLD),
+            "just below the level": self.evidence(worst_cruise_peak_g=2.01),
+            "a check home read more": self.evidence(verification_cruise_peak_g=[1.0, 1.0, 2.2, 1.0, 1.0]),
+        }
+        for name, edit in cases.items():
+            with self.subTest(name):
+                workflow = self.loaded(edit).workflow
+                self.assertEqual(workflow.ordinary_cruise_threshold("x"), (0.0, "margin"))
+                self.assertEqual(workflow.cruise_threshold("x"), 0.0)
+        workflow = self.loaded(lambda saved: saved.update(self.OLD)).workflow
+        self.assertEqual(workflow.describe_cruise_threshold("x"), "off (%s; calibrate X again)" % self.THIN)
+        self.assertEqual(workflow.owner.threshold_g["x"], 8.0)
+
+    def test_missing_or_malformed_evidence_counts_as_unproven(self):
+        cases = {
+            "no evidence": lambda saved: saved.pop("cruise_threshold_calibration"),
+            "evidence is not an object": lambda saved: saved.update(cruise_threshold_calibration=[2.0]),
+            "no worst peak": lambda saved: saved["cruise_threshold_calibration"].pop("worst_cruise_peak_g"),
+            "null worst peak": self.evidence(worst_cruise_peak_g=None),
+            "text worst peak": self.evidence(worst_cruise_peak_g="2.0"),
+            "boolean worst peak": self.evidence(worst_cruise_peak_g=True),
+            "check peaks are not a list": self.evidence(verification_cruise_peak_g=1.0),
+            "null check peak": self.evidence(verification_cruise_peak_g=[1.0, None]),
+            "text check peak": self.evidence(verification_cruise_peak_g=[1.0, "1.0"]),
+        }
+        for name, edit in cases.items():
+            with self.subTest(name):
+                workflow = self.loaded(edit).workflow
+                self.assertEqual(workflow.ordinary_cruise_threshold("x"), (0.0, "margin"))
+                self.assertEqual(workflow.describe_cruise_threshold("x"),
+                                 "off (%s; calibrate X again)" % self.UNPROVEN)
+        # The model loader rejects non-finite numbers; the check does not rely on it.
+        loaded = self.loaded()
+        for peak in (float("nan"), float("inf")):
+            loaded.workflow.model.metadata["x"]["cruise_threshold_calibration"]["worst_cruise_peak_g"] = peak
+            self.assertEqual(loaded.workflow.ordinary_cruise_threshold("x"), (0.0, "margin"))
+
+    def test_explicit_config_value_is_the_users_choice_and_is_not_checked(self):
+        thin = lambda saved: saved.update(self.OLD)
+        for options, expected, text in (({"x_cruise_threshold": 3.25}, (3.25, "config"), "3.25 g (config)"),
+                                        ({"cruise_threshold": 2.8}, (2.8, "config"), "2.8 g (config)"),
+                                        ({"x_cruise_threshold": 0.0}, (0.0, "config"), "off (config)")):
+            with self.subTest(options=options):
+                workflow = self.loaded(thin, **options).workflow
+                self.assertEqual(workflow.ordinary_cruise_threshold("x"), expected)
+                self.assertEqual(workflow.describe_cruise_threshold("x"), text)
+
+    def test_describe_covers_every_other_source(self):
+        loaded = self.loaded(lambda saved: saved.update(self.OLD))
+        workflow = loaded.workflow
+        self.assertEqual(workflow.describe_cruise_threshold("y"), "off")
+        # The saved value is only judged while its model's calibrated threshold is in force.
+        workflow.note_manual_threshold("x", 8.0)
+        self.assertEqual(workflow.describe_cruise_threshold("x"), "off")
+        gentle = Rig({"gentle_homing": True})
+        gentle.owner.cruise_threshold_set, gentle.owner.cruise_threshold_g = {"x"}, {"x": 3.0, "y": 0.0}
+        self.assertEqual(gentle.workflow.describe_cruise_threshold("x"), "off")
+
+    def test_start_reports_an_ignored_value_once_as_advice(self):
+        message = ("accel_homing: X cruise threshold is off: %s. X homes with its 8 g threshold only. "
+                   "Calibrate X again to look for a new cruise threshold." % self.THIN)
+        # Without the interface warning list the advice goes to the log.
+        loaded = self.loaded(lambda saved: saved.update(self.OLD))
+        self.assertEqual(self.logged.call_args_list, [mock.call(message)])
+        # Klipper and Kalico show runtime warnings in the interface.
+        warnings = []
+        loaded.configfile.runtime_warning = warnings.append
+        with mock.patch("logging.warning") as logged:
+            loaded.workflow._validate_model_connection()
+        logged.assert_not_called()
+        self.assertEqual(warnings, [message])
+        self.assertEqual(loaded.workflow.stale_model_axes, {})
+        self.assertEqual(loaded.output, [])
+        for options, edit in (({}, None), ({"x_cruise_threshold": 0.0}, lambda saved: saved.update(self.OLD))):
+            with self.subTest(options=options):
+                quiet, unexpected = self.loaded(edit, **options), []
+                self.logged.assert_not_called()
+                quiet.configfile.runtime_warning = unexpected.append
+                quiet.workflow._validate_model_connection()
+                self.assertEqual(unexpected, [])
+
+    def test_start_advice_never_blocks_the_connection(self):
+        loaded = self.loaded(lambda saved: saved.update(self.OLD))
+
+        def broken(_message):
+            raise RuntimeError("interface warning list is unavailable")
+
+        loaded.configfile.runtime_warning = broken
+        with mock.patch("logging.exception") as logged:
+            loaded.workflow._validate_model_connection()
+        logged.assert_called_once_with("accel_homing: cruise threshold margin notice failed")
+        self.assertEqual(loaded.workflow.ordinary_cruise_threshold("x"), (0.0, "margin"))
 
 
 class OtherCalibrationsTests(unittest.TestCase):

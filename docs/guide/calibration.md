@@ -421,15 +421,17 @@ After the ten checks pass, ordinary calibration also looks for a lower
 2. With `p` the largest `cruise_peak_g` of those eleven homes, the candidate
    is the smallest value of the calibration grid (start plus whole STEPs,
    below the start too, at least 1 g) that is at least
-   `max(1.2 * p, p + 0.1)`.
+   `max(1.5 * p, p + 0.1)`.
 3. It is offered only below 75% of the threshold that will be saved. Otherwise
    the console gives the numbers and no cruise threshold is saved. An axis
    with a strong vibration spot mid-travel ends here.
 4. Five more homes from the midpoint run at the same tested threshold with the
    candidate active once the move cruises. Each must pass the travel
    plausibility check, use the cruise threshold, and keep the travel spread of
-   the ten checks plus these homes at most 2.00 mm. The console prints one
-   line per home.
+   the ten checks plus these homes at most 2.00 mm. Each must also record its
+   own `cruise_peak_g`, and the candidate must keep the margin of step 2 over
+   it: a 3 g candidate fails on a home that reads 2.1 g, which needs 3.15 g.
+   The console prints one line per home.
 5. If all five pass, the candidate is saved with the model and the axis is
    released from the fifth home. If one fails, no cruise threshold is saved,
    and the console says why. The threshold that the ten checks qualified is
@@ -516,13 +518,24 @@ again. Failed qualification stages no replacement threshold. Beta proposals are
 unchanged.
 
 A verified cruise threshold is saved as `cruise_threshold_g` in the model
-metadata, with the evidence in `cruise_threshold_calibration` (the peaks, the
+metadata, with the evidence in `cruise_threshold_calibration` (the peaks of the
+eleven homes, the peaks of the check homes in `verification_cruise_peak_g`, the
 margin and 75% constants, the number of check homes and their travel range).
 Ordinary homing uses it while that model's calibrated threshold is in force:
 not for a manual or temporary threshold, a stale model or gentle mode. An
 explicit `x_cruise_threshold`, `y_cruise_threshold` or `cruise_threshold`,
 including 0, replaces it. A later calibration without one removes it. Older
 models have no cruise threshold.
+
+The saved value is used only if that evidence shows the margin of
+[step 2](#cruise-threshold) over every recorded peak. A value saved with the
+earlier 1.2 factor that is below the 1.5 level, or one without usable evidence,
+is ignored until the axis is calibrated again: the axis homes with its normal
+threshold only. For example, 3.25 g saved for 2.7 g of steady travel is off,
+because 2.7 g now needs 4.05 g. Klipper shows a warning at start, and
+`ACCEL_HOMING_STATUS` shows `off (saved 3.25 g is below the 4.05 g now required
+for the 2.7 g steady travel of its calibration; calibrate X again)`. An
+explicit option is the user's choice and is not checked.
 
 Console output and saved metadata distinguish `tested_threshold_g`,
 `saved_threshold_g` and `threshold_margin_g` (the applied margin, normally 0.5),
