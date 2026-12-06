@@ -142,6 +142,24 @@ class CruiseCalibrationTests(unittest.TestCase):
         obj.cmd_STATUS(types.SimpleNamespace(respond_info=lines.append))
         self.assertIn("accel_homing: cruise threshold X off, Y 2.5 g (model)", lines)
         self.assertEqual((describe("x"), describe("y")), ("off", "2.5 g (model)"))
+        # A value that fired mid-travel is off until restart, whatever its source.
+        obj.cruise_suspended.add("y")
+        lines = []
+        obj.cmd_STATUS(types.SimpleNamespace(respond_info=lines.append))
+        self.assertIn("accel_homing: cruise threshold X off, Y off until restart, it fired mid-travel "
+                      "(2.5 g (model))", lines)
+
+    def test_status_says_why_a_saved_cruise_threshold_is_not_used(self):
+        obj = make_homing()
+        obj.workflows.model = types.SimpleNamespace(thresholds={"y": 8.0}, metadata={"y": {
+            "cruise_threshold_g": 3.25, "cruise_threshold_calibration": {"worst_cruise_peak_g": 2.7}}})
+        obj.workflows.manual_axes = {"x"}
+        obj.cruise_threshold_set = set()
+        obj.cruise_suspended.add("y")    # already off: the reason stays the saved margin
+        lines = []
+        obj.cmd_STATUS(types.SimpleNamespace(respond_info=lines.append))
+        self.assertIn("accel_homing: cruise threshold X off, Y off (saved 3.25 g is below the 4.05 g now "
+                      "required for the 2.7 g steady travel of its calibration; calibrate Y again)", lines)
 
     def test_mid_travel_spike_is_not_offered_and_the_normal_model_is_saved(self):
         rig = cruise_rig()

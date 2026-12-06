@@ -168,7 +168,8 @@ frequency, the usual tone. Calibrate again after the change. See
 
 An axis calibrated before this rule keeps its saved threshold, which can sit
 only 0.5 g above the tested value. If it triggers early without a warning in
-its calibration, calibrate it again.
+its calibration, calibrate it again. What an ordinary home does with such a
+trigger is under [a home triggers before the stop](#a-home-triggers-before-the-stop).
 
 **What you see:** `cruise threshold dropped: start-up trigger at ... mm on the
 normal ... g threshold`.
@@ -227,10 +228,88 @@ tolerance, and a contact during braking is rejected. Raise `homing_accel` to
 the value in the message or lower `homing_speed`. See the
 [gentle braking window](calibration.md#gentle-mode-braking-window).
 
+### A home triggers before the stop
+
+**What you see:** G28 touches a stop more than twice, and the console shows
+`accel_homing: <AXIS> triggered away from the stop and was re-homed. Touches
+travelled <t1>/<t2>/... mm; the last one repeated an earlier trigger from a
+known distance, so the stop is confirmed there.`
+
+The detector stops the move on one reading over the threshold. This time
+vibration reached it before the stop did, and the
+[confirmation touch](configuration.md#confirmation-touch) caught it: the home
+is correct. Before the confirmation touch existed, that trigger was the origin.
+
+The travels tell where it happened:
+
+- A first travel of a few millimetres: the start of the move. The acceleration
+  ramp shook the sensor over the normal threshold. Lower `homing_accel` and
+  calibrate the axis again.
+- A first travel well into the move: steady travel. If the log line of that
+  touch has `cruise threshold ... g`, the cruise threshold fired; see the next
+  entry. Otherwise the normal threshold is too close to the travel vibration:
+  try a different `homing_speed` or the [notch filter](../advanced/notch.md)
+  and calibrate again.
+- A short travel after the first touch (for example `150.00/1.20/10.00`): the
+  confirmation touch itself triggered as it started, and was repeated.
+
+It is occasional by nature: the reading only sometimes gets that high. If it
+happens on most homes, calibrate the axis again. Calibration now saves a
+threshold with more room over these readings and warns when it cannot; see
+`calibration margin warning` above.
+
+**What you see:** `accel_homing: <AXIS> cruise threshold <C> g fired mid-travel
+on a <R> g reading that the <T> g threshold would have ignored. Ordinary homes
+of <AXIS> run without a cruise threshold until Klipper restarts`.
+
+The touch that used the cruise threshold stopped away from the stop: the next
+touch ran clearly past that place. The reading was below the normal threshold,
+so only the cruise threshold can have fired. It stays off for that axis until
+Klipper restarts, and `ACCEL_HOMING_STATUS` shows `off until restart, it fired
+mid-travel`. Calibrate the axis again (no restart needed first), or set
+`<axis>_cruise_threshold: 0`.
+
+### `stop not confirmed`
+
+**What you see:** G28 touches a stop six times and stops with
+`accel_homing: <AXIS> stop not confirmed: 6 touches travelled <t1>/.../<t6> mm
+and none repeated an earlier trigger from the <D> mm confirmation distance
+within 1.5 mm at steady speed`. Klipper switches the motors off.
+
+No touch stopped where an earlier one had. Read the travels:
+
+- Most of them a few millimetres: the axis triggers as nearly every move
+  starts. The threshold is far too close to the start-up jolt. Lower
+  `homing_accel` and calibrate again.
+- Travels that keep changing: triggers at random places. The threshold is in
+  the travel vibration. Calibrate again; try another `homing_speed` or the
+  [notch filter](../advanced/notch.md).
+- The same travel every time, a little longer than `<D>` (for example
+  `175.00/12.10/12.10/...`): steps are lost while each touch pushes into the
+  stop, more than the window allows. Lower `homing_speed`; see
+  [the axis loses position or skips steps](#the-axis-loses-position-or-skips-steps-after-homing).
+- Travels that grow by the same step (for example
+  `150.00/10.00/13.00/16.00/19.00/22.00`): every touch found the stop, but
+  while the move still accelerated, and the back-off grew each time. The
+  planner ramps much longer than estimated. Set `confirm_dist` to the last
+  travel plus a few millimetres, or lower `homing_speed`.
+
+To home with a single, unconfirmed touch, set `confirm_dist: 0`. A false
+trigger is then accepted as the origin.
+
+**What you see:** `accel_homing: <AXIS> cannot be confirmed: this homing code
+offers no home_rails to home the axis again`.
+
+Something other than Klipper's or Kalico's own homing code homes this axis, and
+the plugin has no way to home it again. Nothing moved. Report it; to use that
+code, `confirm_dist: 0` and `min_home_dist: 0` accept a single touch.
+
 ### `homed after ... mm, less than min_home_dist ... times`
 
 **What you see:** homing stops with an error, and the printer moved only a short
-distance each time.
+distance each time. This error needs `confirm_dist: 0` or a rail with
+`homing_retract_dist` above zero; with the confirmation touch,
+`min_home_dist` only lengthens its back-off.
 
 The full error is `accel_homing: <AXIS> homed after <t1>/<t2>/<t3> mm, less than
 min_home_dist <N> mm, 3 times. The stop was not confirmed, homing stopped`.
@@ -294,6 +373,10 @@ Checks:
   commented it out, so the motors home at `run_current` and push harder into
   the stop. Reinstalling prints a note for each such line; uncomment it by
   hand.
+
+Lost steps also make a [confirmation touch](configuration.md#confirmation-touch)
+travel longer than its back-off. Its window allows for the push of the touch
+before it, up to 1.5 mm more.
 
 To see whether the position belief was wrong before the home, compare these
 fields of the first pass. They are diagnostic only.

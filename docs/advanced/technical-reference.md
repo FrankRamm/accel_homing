@@ -266,6 +266,38 @@ travel. These are diagnostic only.
 `min_home_dist` judges the first pass of each G28 (the long approach). With
 `homing_retract_dist` above zero the second touch only travels the retract;
 acceptance, the final release and record identity still use the final pass.
+With `confirm_dist`, on a rail without Klipper's own second touch, it only
+lengthens the confirmation back-off.
+
+The confirmation touch (`confirm_dist`, see
+[configuration](../guide/configuration.md#confirmation-touch)) verifies each
+plugin axis right after its own `home_rails` call returns, so before the next
+axis homes: the plugin wraps `home_rails` of the homing state for the duration
+of `kinematics.home` and falls back to one pass after it. Every touch is a
+complete `home_rails` call with a full-range seek, so events, homing current
+and acceleration are applied per touch. A touch after the first seeks no
+further than `rail range * travel_margin` minus the net travel so far, at
+least twice the confirmation distance plus 3 mm. It is pass 1 of its own
+session, runs on the normal threshold and adds one line to the history.
+
+A touch confirms when it is past the start of the move and its travel is
+within `-1.5 .. +1.5 mm + lost steps` of the back-off, or of an earlier touch
+from the same start that stopped short and was past the start of its move
+too. Lost steps are bounded by the `post_trigger_mm` of the touch that was
+backed off from, at most 1.5 mm. "Past the start of the move" comes from
+`steady_before_trigger` in the record: the commanded step rate 40 ms before
+the trigger sample was at least 95% of the rate at it, both taken over 10 ms
+of step history. Without step history the estimate `speed^2 / (2 *
+acceleration) + 40 ms * speed` of travel is used; it counts the Kalico rail
+acceleration and the per-axis limits of `limited_cartesian` and
+`limited_corexy`. The back-off is at least that estimate plus 10 ms of travel
+and 2 mm. A touch at the candidate with `steady_before_trigger` false adds
+30 ms of travel (at least 2 mm) to the back-off of that axis until restart.
+The first back-off of a home whose first touch travelled less than the
+confirmation distance is longer by that travel. The record of a confirmed
+home has `stop_confirmed`, `confirm_dist_mm` and `confirm_travels_mm` (every
+touch of that home). The printer status has `confirm_dist` and
+`cruise_suspended`.
 
 With a notch enabled, every armed packet is checked against the filter rate.
 For decoded batches, the packet period must be within 2%, and the interval

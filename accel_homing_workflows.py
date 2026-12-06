@@ -1166,7 +1166,10 @@ class AccelHomingWorkflows:
                 raise self._error("Saved XYZ-magnitude homing model requires automatic axis mapping; "
                                   "recalibrate with ACCEL_HOMING_CALIBRATE AXIS=%s CENTERED=1 "
                                   "before ordinary homing" % axis.upper())
-            if (not self.gentle_homing and axis in self.owner.rails_by_axis
+            # Once per G28: a confirmation touch or re-home of the same home says nothing new.
+            context = getattr(self.owner, "ordinary_home", None)
+            rehome = isinstance(context, dict) and context.get("verifying")
+            if (not rehome and not self.gentle_homing and axis in self.owner.rails_by_axis
                     and not (axis in self.manual_axes or self._temporary_manual_threshold(axis))):
                 self._motion_context_notice(axis, metadata)
             if metadata.get("impact_metric") == "mapped_axis":

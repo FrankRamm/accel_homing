@@ -71,6 +71,7 @@ python3 -B -m unittest discover -s tests -p 'test_troubleshoot*.py' -v
 The tests cover installation/ownership, current-edit preservation, backup-free
 operation and recovery from write failures, adapter contracts and faults,
 fresh references, legacy/vector detector behavior, single-pass homing/release,
+the confirmation touch (scripted touches and a seeded simulation of a rail),
 noise selection, calibration geometry/early returns/repeatability, accuracy
 capture/recovery/statistics, PNG rendering and the isolated Beta experiment.
 TROUBLESHOOT adds fixed-setting motion equivalence, passive stop ordering,

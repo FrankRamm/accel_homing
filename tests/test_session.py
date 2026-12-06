@@ -394,6 +394,7 @@ class StatusTest(unittest.TestCase):
         obj.notch_profiles["y"]["q"] = 20.
         self.assertEqual(status["signal_filter"]["y"]["q"], 10.)
         self.assertEqual(set(status), {"threshold_g", "impact_sign", "homing_accel", "back_off_dist", "min_home_dist",
+                                       "confirm_dist", "cruise_suspended",
                                        "homing", "baseline", "sample_timing_fault", "last", "sensor",
                                        "backend", "workflows", "signal_filter"})
 

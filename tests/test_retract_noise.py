@@ -70,7 +70,8 @@ class FinalRetractTests(unittest.TestCase):
             return "stock result"
 
         kin.home = home
-        obj = make_homing(kin=kin, toolhead_cls=PositionedToolhead)
+        # The final back-off alone: the confirmation touch has its own tests.
+        obj = make_homing(kin=kin, toolhead_cls=PositionedToolhead, options={"confirm_dist": "0"})
         objects["owner"] = obj
         endstops = with_endstops(obj, tuple(axes))
         for axis in axes:

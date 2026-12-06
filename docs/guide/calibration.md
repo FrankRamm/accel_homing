@@ -548,7 +548,9 @@ metadata, with the evidence in `cruise_threshold_calibration` (the peaks of the
 eleven homes, the peaks of the check homes in `verification_cruise_peak_g`, the
 margin and 75% constants, the number of check homes and their travel range).
 Ordinary homing uses it while that model's calibrated threshold is in force:
-not for a manual or temporary threshold, a stale model or gentle mode. An
+not for a manual or temporary threshold, a stale model or gentle mode, and not
+on a [confirmation touch](configuration.md#confirmation-touch). One that fired
+mid-travel is off until Klipper restarts. An
 explicit `x_cruise_threshold`, `y_cruise_threshold` or `cruise_threshold`,
 including 0, replaces it. A later calibration without one removes it. Older
 models have no cruise threshold.
@@ -603,7 +605,7 @@ The model also records `effective_homing_speed_mm_s` and
 ran at, `min(homing_speed, max_velocity)` and `min(max_accel, homing_accel)` (or
 a rail's own homing acceleration on Kalico). These do not make a model stale.
 Before each G28 of a calibrated axis, outside gentle mode, the console prints one
-notice when the effective speed is lower than at calibration (a softer impact
+notice (not again for the confirmation touch of that home) when the effective speed is lower than at calibration (a softer impact
 may not reach the threshold, so the motor can push into the stop without
 triggering) or the effective acceleration differs (a higher one raises the
 start-up ramp and can trigger early). Models saved before this version compare

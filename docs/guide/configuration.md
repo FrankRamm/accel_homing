@@ -17,7 +17,7 @@ The installer writes the settings for you. In most cases you only need the plugi
 accel_chip: auto
 ```
 
-In the existing `[stepper_x]` you need `endstop_pin: accel_homing:x` and `homing_retract_dist: 0`. In the existing `[stepper_y]` you need `endstop_pin: accel_homing:y` and `homing_retract_dist: 0`. The [threshold](glossary.md#threshold) is normally set for you by [calibration](glossary.md#calibration). The rest of this page is reference for when you want to change something.
+In the existing `[stepper_x]` you need `endstop_pin: accel_homing:x` and `homing_retract_dist: 0`. In the existing `[stepper_y]` you need `endstop_pin: accel_homing:y` and `homing_retract_dist: 0`. The [threshold](glossary.md#threshold) is normally set for you by [calibration](glossary.md#calibration). Every G28 touches each stop twice: the second touch [confirms the first](#confirmation-touch). The rest of this page is reference for when you want to change something.
 
 Use the installer-created configuration as your starting point. Do not paste a
 second `[accel_homing]` section or duplicate stepper sections. The annotated
@@ -61,6 +61,9 @@ homing_retract_dist: 0
 Keep the machine's correct `position_min`, `position_max`, `position_endstop`,
 `homing_positive_dir` and suitable homing speed. Do not copy another printer's
 geometry or current. Workflows also require `min_home_dist` absent/zero.
+`homing_retract_dist: 0` leaves the second touch to the plugin's
+[confirmation touch](#confirmation-touch), which starts far enough back to be
+at full speed.
 Installation preserves speed unless `--homing-speed` explicitly changes it.
 
 ## Thresholds and saved models
@@ -175,7 +178,9 @@ finite. Sensor timing options do not make host-delivered stopping real time.
 | `homing_accel` | `5000` | Homing/release/early-return acceleration cap in mm/s²; nonnegative; `0` leaves the live limit unchanged. Never raises a lower live acceleration. |
 | `back_off_dist` | `5` | Shared fallback for the final successful XY release and cross-axis release in mm; at least 0, no maximum, zero disables. Not a second touch. |
 | `x_back_off_dist`, `y_back_off_dist` | `back_off_dist` | Per-axis override of the release distance in mm; at least 0, no maximum, zero disables that axis. There is no Z back-off option. |
-| `min_home_dist` | `0` | Minimum G28 travel in mm before a home is trusted; a shorter home backs off this distance and homes again (up to 2 times, at homing_speed). With `homing_retract_dist` set, the first approach is judged, not the second touch. 0 disables. Not used by calibration workflows. |
+| `confirm_dist` | `10` | Every ordinary G28 home is confirmed by a second touch: the axis backs off this distance in mm and touches again, and the home counts once that touch stops at the same place within 1.5 mm. A trigger away from the stop is re-homed. Lengthened when the acceleration ramp needs more room. 0 leaves a single, unconfirmed touch. Not used by calibration workflows. See [confirmation touch](#confirmation-touch). |
+| `x_confirm_dist`, `y_confirm_dist` | `confirm_dist` | Per-axis override. |
+| `min_home_dist` | `0` | With `confirm_dist`, on a rail without Klipper's own second touch: only lengthens the confirmation back-off to this distance in mm. With `confirm_dist: 0`, or on a rail with `homing_retract_dist` above zero: minimum G28 travel before a home is trusted; a shorter home backs off this distance and homes again (up to 2 times, at homing_speed), and a longer one is accepted as it is. With `homing_retract_dist` set, the first approach is judged, not the second touch. 0 disables. Not used by calibration workflows. |
 | `x_min_home_dist`, `y_min_home_dist` | `min_home_dist` | Per-axis override. |
 | `cruise_threshold` | Saved model, else off | Lower trigger threshold in g that replaces the axis threshold once the homing move cruises: after the acceleration ramp plus 0.25 s. Replaces the value calibration saved; 0 disables. See [cruise threshold](#cruise-threshold-dev). |
 | `x_cruise_threshold`, `y_cruise_threshold` | `cruise_threshold` | Per-axis override; also replaces the saved value, 0 included. |
@@ -189,6 +194,94 @@ finite. Sensor timing options do not make host-delivered stopping real time.
 | `charts_directory` | `accel_homing_charts/` beside main config | PNG output directory; use a writable path with hard-link support. |
 
 The Kalico stepper-section `min_home_dist` stays disabled; this plugin option provides the behaviour on both Klipper and Kalico.
+
+## Confirmation touch
+
+The detector stops the move on the first reading over the threshold. The stop
+does that. So, now and then, does vibration: while the move starts, or during
+travel. One trigger is therefore not proof of the stop, and a home taken from
+a false one leaves the origin wrong by the distance that was still to go.
+
+With `confirm_dist` (default 10 mm) every ordinary G28 home touches twice:
+
+1. The axis homes as before. The trigger is only a candidate.
+2. It backs off `confirm_dist` from that trigger and homes again.
+3. If this touch stops after the same distance, within 1.5 mm, the stop is
+   confirmed. The origin is this last touch.
+
+After a false trigger the second approach does not stop after `confirm_dist`.
+It runs on to the real stop, which becomes the candidate and is confirmed the
+same way: three touches. A touch that stops short of its candidate is repeated
+from the same start. If two touches from one start stop at the same place,
+both well after the start of the move, that place is the stop: this is a home
+that began with the carriage resting on the stop, where the first trigger
+comes late. After five re-homes without agreement G28 fails
+with [`stop not confirmed`](troubleshooting.md#stop-not-confirmed).
+
+Each axis is confirmed before the next one homes, so Y and Z never start from
+an unconfirmed X. The console stays quiet when both touches agree. When a
+trigger was away from the stop it prints one line with the travel of every
+touch; see [a home triggers before the stop](troubleshooting.md#a-home-triggers-before-the-stop).
+
+```ini
+[accel_homing]
+confirm_dist: 10      # default; 0 keeps a single, unconfirmed touch
+# x_confirm_dist: 15  # per axis
+```
+
+Details:
+
+- Cost: one more impact per axis and roughly a second per axis on every G28.
+- The back-off is lengthened when 10 mm is not enough to reach `homing_speed`
+  and leave the start of the move behind: ramp distance + 50 ms of travel +
+  2 mm. `min_home_dist`, when larger, is used instead. `ACCEL_HOMING_STATUS`
+  shows the distance in use.
+- A trigger while the move still accelerates, or within 40 ms after, confirms
+  nothing: false triggers of the start of a move repeat at the same travel.
+  The plugin reads this from the step history of the move.
+- When a confirmation touch finds the stop again while the move still
+  accelerated, the estimate of the ramp was too short (input shaping stretches
+  it). The back-off of that axis then grows by 30 ms of travel, at least 2 mm,
+  and stays longer until Klipper restarts; at most five times. The log has one
+  line; that home takes one more touch.
+- After a first touch that travelled less than the confirmation distance, the
+  back-off goes that much further: to the confirmation distance behind where
+  the home began. A home that began on the stop triggers late by up to that
+  travel, and its next touch is then past the start of the move either way.
+- Steps lost while a touch pushes into the stop make the next approach longer.
+  The window allows for that push (`post_trigger_mm`, at most 1.5 mm more).
+- Re-homes use the normal threshold, never the
+  [cruise threshold](#cruise-threshold-dev). A cruise threshold that fired
+  mid-travel is switched off for that axis until Klipper restarts.
+- A confirmation touch seeks no further than the rail still allows after the
+  touches before it, so a missed stop is pushed for less time than a whole
+  rail takes. It then fails as any missed stop: `no impact within the expected
+  travel`.
+- A rail with `homing_retract_dist` above zero keeps Klipper's own second
+  touch and gets no confirmation touch when that second touch ran. It starts
+  only the retract distance away, usually inside the start of the move, so it
+  is the weaker check. Kalico with `use_sensorless_homing` only retracts;
+  those homes are confirmed.
+- Calibration and the other workflows are not confirmed. They judge each home
+  against the known distance from the centre.
+
+Limits:
+
+- The back-off is blind. After a false trigger right at the start of a move
+  that began next to the far end of the rail, it pushes into that end before
+  the home recovers: up to the back-off in use, which `ACCEL_HOMING_STATUS`
+  shows.
+- Something that triggers at one fixed position (a cable that snags, a damaged
+  rail) triggers there twice and is confirmed like a stop.
+- A trigger within the window of the stop is taken as the stop. The origin
+  can then be off by up to 1.5 mm.
+- A Kalico stepper-section `min_home_dist` adds Kalico's own re-home to a
+  short touch. A false trigger on the confirmation touch then ends G28 with an
+  error instead of being repeated. Leave that option disabled.
+
+`confirm_dist: 0` restores a single touch. A false trigger is then accepted
+as the origin wherever it happens; `min_home_dist` only catches the ones near
+the start of the move.
 
 ## Cruise threshold (dev)
 
@@ -235,9 +328,13 @@ saved value applies only while its model's calibrated threshold is in force,
 not with a manual or temporary threshold. Calibration homes (except its own
 five checks), gentle homing and ACCEL_HOMING_EXPERIMENT ignore it. A home that
 used it reports `cruise threshold ... g` in its status line and
-`cruise_threshold_active` in its record. Too low a value triggers mid-travel and leaves a wrong origin, so
-check several homes after setting it; `min_home_dist` does not catch a false
-trigger that happens after its distance.
+`cruise_threshold_active` in its record. Too low a value triggers mid-travel.
+The [confirmation touch](#confirmation-touch) then re-homes the axis and
+switches the cruise threshold off until Klipper restarts, with a console line;
+`ACCEL_HOMING_STATUS` shows `off until restart, it fired mid-travel`. With
+`confirm_dist: 0` such a trigger leaves a wrong origin, and `min_home_dist`
+does not catch a false trigger that happens after its distance. Check several
+homes after setting a manual value.
 
 ## Experimental notch filter (dev)
 

@@ -292,6 +292,16 @@ class EffectiveMotionContextTests(unittest.TestCase):
                 self.assertIn("Restore the toolhead limits or recalibrate this axis", notices[0])
                 self.assertEqual(rig.toolhead.moves, [])
 
+    def test_confirmation_touch_of_the_same_g28_does_not_repeat_the_notice(self):
+        rig = self.reloaded()
+        rig.toolhead.get_max_velocity = lambda: (80., 50000.)
+        rig.owner.ordinary_home = {"valid": True, "verifying": True}
+        rig.workflow.check_home_axes(["x"])
+        self.assertEqual(self.notices(rig), [])
+        rig.owner.ordinary_home = {"valid": True, "verifying": False}
+        rig.workflow.check_home_axes(["x"])
+        self.assertEqual(len(self.notices(rig)), 1)
+
     def test_kalico_rail_acceleration_counts_as_the_effective_value(self):
         rig = self.reloaded()
         rig.owner.rails_by_axis["x"].info.accel = 2500.

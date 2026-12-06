@@ -1,0 +1,935 @@
+"""confirm_dist: every ordinary home is confirmed by a second touch."""
+import types
+import unittest
+
+from harness import CommandError, make_homing, plugin
+from test_retract_noise import PositionedToolhead
+from test_session import FakeRail, info, start_session, with_endstops
+from test_workflows import Kin
+
+TOLERANCE = plugin.SECOND_TOUCH_TOLERANCE
+# 6 Dec log: the 3.25 g cruise threshold stopped X mid-travel on a 3.36 g reading.
+CRUISE = {"cruise_threshold_active": True, "cruise_threshold_g": 3.25,
+          "onset_g": 3.36, "threshold_g": 4.75}
+
+
+class ConfirmHomeTests(unittest.TestCase):
+    def machine(self, axes="x", travels=None, extras=None, options=None, bounds=(0.0, 300.0),
+                positive=False, speed=100.0, retract=0.0, through_home_rails=False,
+                reasons=None, homing_info=None):
+        """travels: {axis: [first home, re-home 1, ...]}, the travel of each home in turn.
+
+        extras: {axis: [record fields of each home]}. With through_home_rails the
+        first homes go through homing.home_rails, as stock kinematics do.
+        """
+        travels = {a: list((travels or {}).get(a, [150.0, 10.0])) for a in axes}
+        kin = Kin()
+        state = types.SimpleNamespace(calls=[], order=[], homes={a: 0 for a in axes},
+                                      on_rehome=None, on_first=None, notices=[], budgets=[])
+        objects = {}
+
+        def run_home(homing, axis):
+            obj = objects["owner"]
+            rail = obj.rails_by_axis[axis]
+            index = "xy".index(axis)
+            number = state.homes[axis]
+            script = travels[axis]
+            if number >= len(script):
+                raise AssertionError("unexpected home %d of %s" % (number + 1, axis))
+            reason = (reasons or {}).get(axis, ["impact"] * len(script))[number]
+            state.homes[axis] += 1
+            state.order.append((axis, number))
+            obj.homing_active = True
+            obj.session_axes = {axis: rail}
+            obj.homed_before = None
+            obj.first_pass = None
+            record = {"axis": axis, "result": reason, "moving": True, "motion_seen": True,
+                      "travel_mm_exact": script[number]}
+            record.update(((extras or {}).get(axis) or [{}] * len(script))[number])
+            obj.last[axis] = record
+            obj.last_pass = types.SimpleNamespace(axis=axis, reason=reason, record=record)
+            kin.limits[index] = bounds
+            obj.toolhead.position[index] = rail.get_homing_info().position_endstop
+            obj._handle_rails_end(homing, [rail])
+
+        class Homing:
+            def home_rails(self_, rails, forcepos, homepos):
+                owner = objects["owner"]
+                axis = next(a for a in axes if owner.rails_by_axis[a] is rails[0])
+                state.calls.append((axis, None if forcepos is None else list(forcepos),
+                                    None if homepos is None else list(homepos)))
+                if forcepos is not None:
+                    state.budgets.append(owner.ordinary_home.get("travel_budget", {}).get(axis))
+                elif state.on_first:
+                    state.on_first(axis)
+                run_home(self_, axis)
+                if state.on_rehome and forcepos is not None:
+                    state.on_rehome()
+
+        def home(homing):
+            for axis in axes:
+                if through_home_rails:
+                    homing.home_rails([objects["owner"].rails_by_axis[axis]], None, None)
+                else:
+                    run_home(homing, axis)
+            return "stock result"
+
+        kin.home = home
+        obj = make_homing(kin=kin, toolhead_cls=PositionedToolhead, options=options or {})
+        obj.fake_printer.objects["gcode"].respond_info = state.notices.append
+        objects["owner"] = obj
+        endstops = with_endstops(obj, tuple(axes))
+        for axis in axes:
+            rail_info = homing_info or info(speed=speed, retract=retract)._replace(
+                positive_dir=positive, position_endstop=bounds[1] if positive else bounds[0])
+            obj.rails_by_axis[axis] = FakeRail(endstops[axis], rail_info, rng=bounds)
+        state.homing = Homing()
+        return obj, kin, state
+
+    def rehomes(self, state):
+        return [call for call in state.calls if call[1] is not None]
+
+    def targets(self, obj):
+        return [move[0] for move in obj.toolhead.moves]
+
+    def test_options_default_on_with_axis_overrides(self):
+        self.assertEqual(make_homing().confirm_dist, {"x": 10.0, "y": 10.0})
+        obj = make_homing(options={"confirm_dist": "0", "y_confirm_dist": "15"})
+        self.assertEqual(obj.confirm_dist, {"x": 0.0, "y": 15.0})
+        self.assertEqual(obj.get_status(0.0)["confirm_dist"], obj.confirm_dist)
+        self.assertEqual(obj.get_status(0.0)["cruise_suspended"], [])
+        for options in ({"x_confirm_dist": "-1"}, {"confirm_dist": "inf"}, {"y_confirm_dist": "nan"}):
+            with self.subTest(options=options):
+                with self.assertRaises(Exception) as ctx:
+                    make_homing(options=options)
+                self.assertEqual(type(ctx.exception).__name__, "ConfigError")
+
+    def test_real_stop_is_confirmed_by_one_more_touch(self):
+        obj, kin, state = self.machine("x", {"x": [150.0, 10.04]})
+        with self.assertLogs(level="INFO") as logs:
+            self.assertEqual(kin.home(state.homing), "stock result")
+        self.assertEqual(len(self.rehomes(state)), 1)
+        axis, forcepos, homepos = self.rehomes(state)[0]
+        # The re-home may travel the whole rail: the first trigger is not trusted.
+        self.assertEqual((forcepos[0], homepos), (450.0, [0.0, None, None, None]))
+        # Back off the confirmation distance, then the final back-off.
+        self.assertEqual(obj.toolhead.moves, [([10.0, None, None], 100.0), ([5.0, None, None], 100.0)])
+        self.assertIn(obj.baseline_time, obj.toolhead.dwells)
+        record = obj.last["x"]
+        self.assertIs(record["stop_confirmed"], True)
+        self.assertEqual(record["confirm_dist_mm"], 10.0)
+        self.assertEqual(record["confirm_travels_mm"], (150.0, 10.04))
+        self.assertEqual(state.notices, [])
+        self.assertIn("accel_homing: X stop confirmed by a second touch (travels 150.00/10.04 mm)",
+                      [r.getMessage() for r in logs.records])
+        self.assertIn("stop confirmed by a second touch",
+                      plugin.describe(dict(record, **{"pass": 1, "onset_g": 9.0, "impact_peak_g": 12.0,
+                                                      "noise_pos_g": 1.0, "noise_neg_g": 1.0})))
+
+    def test_mid_travel_false_trigger_runs_on_to_the_stop_and_is_recovered(self):
+        obj, kin, state = self.machine("x", {"x": [130.35, 54.65, 10.0]}, extras={"x": [CRUISE, {}, {}]})
+        kin.home(state.homing)
+        self.assertEqual(len(self.rehomes(state)), 2)
+        self.assertEqual(self.targets(obj), [[10.0, None, None], [10.0, None, None], [5.0, None, None]])
+        self.assertIs(obj.last["x"]["stop_confirmed"], True)
+        self.assertEqual(obj.last["x"]["confirm_travels_mm"], (130.35, 54.65, 10.0))
+        self.assertEqual(len(state.notices), 2)
+        self.assertIn("X cruise threshold 3.25 g fired mid-travel on a 3.36 g reading that the 4.75 g "
+                      "threshold would have ignored. Ordinary homes of X run without a cruise "
+                      "threshold until Klipper restarts", state.notices[0])
+        self.assertIn("X triggered away from the stop and was re-homed. Touches travelled "
+                      "130.35/54.65/10.00 mm; the last one repeated an earlier trigger from a known "
+                      "distance", state.notices[1])
+        self.assertEqual(obj.cruise_suspended, {"x"})
+        self.assertEqual(obj.get_status(0.0)["cruise_suspended"], ["x"])
+
+    def test_cruise_trigger_is_blamed_even_when_a_short_touch_comes_in_between(self):
+        # The touch after the cruise trigger stops short, so the candidate stays the
+        # cruise trigger; the one after that runs past it and proves it false.
+        obj, kin, state = self.machine("x", {"x": [130.0, 1.5, 55.0, 10.0]},
+                                       extras={"x": [CRUISE, {}, {}, {}]})
+        kin.home(state.homing)
+        self.assertEqual(self.targets(obj),
+                         [[10.0, None, None], [1.5, None, None], [10.0, None, None], [5.0, None, None]])
+        self.assertEqual(obj.cruise_suspended, {"x"})
+
+    def test_suspended_cruise_threshold_is_reported_once(self):
+        obj, kin, state = self.machine("x", {"x": [130.0, 55.0, 10.0]}, extras={"x": [CRUISE, {}, {}]})
+        obj.cruise_suspended.add("x")
+        kin.home(state.homing)
+        self.assertEqual(len(state.notices), 1)
+        self.assertIn("triggered away from the stop", state.notices[0])
+
+    def test_cruise_threshold_is_blamed_only_on_evidence(self):
+        cases = (
+            # The normal threshold would have fired on that reading too.
+            ([130.0, 55.0, 10.0], dict(CRUISE, onset_g=5.2)),
+            # The cruise threshold was not in force yet.
+            ([130.0, 55.0, 10.0], dict(CRUISE, cruise_threshold_active=False)),
+            ([130.0, 55.0, 10.0], dict(CRUISE, onset_g=None)),
+            # Unknown travel shows nothing about the candidate.
+            ([150.0, None, 10.0], CRUISE),
+            # A real stop whose confirmation reads a little long (lost steps, late detection).
+            ([179.79, 12.0, 10.0], dict(CRUISE, onset_g=4.62)),
+            ([179.79, 13.0, 10.0], dict(CRUISE, onset_g=4.62)),
+        )
+        for script, extra in cases:
+            with self.subTest(script=script, extra=extra):
+                obj, kin, state = self.machine("x", {"x": script}, extras={"x": [extra, {}, {}]})
+                kin.home(state.homing)
+                self.assertEqual(obj.cruise_suspended, set())
+                self.assertEqual(len(state.notices), 1)
+        obj, kin, state = self.machine("x", {"x": [179.79, 13.01, 10.0]},
+                                       extras={"x": [dict(CRUISE, onset_g=4.62), {}, {}]})
+        kin.home(state.homing)
+        self.assertEqual(obj.cruise_suspended, {"x"})
+
+    def test_start_of_move_false_trigger_is_recovered(self):
+        # 4 and 5 Dec logs: X and Y "homed" 1.1 to 1.65 mm into the move.
+        obj, kin, state = self.machine("xy", {"x": [1.65, 158.35, 10.0], "y": [1.0, 189.0, 9.9]})
+        kin.home(state.homing)
+        self.assertEqual([call[0] for call in self.rehomes(state)], ["x", "x", "y", "y"])
+        self.assertIs(obj.last["x"]["stop_confirmed"], True)
+        self.assertIs(obj.last["y"]["stop_confirmed"], True)
+        self.assertEqual(obj.toolhead.moves[-1][0], [5.0, 5.0, None])
+
+    def test_false_trigger_on_the_confirmation_touch_repeats_it_from_the_same_place(self):
+        obj, kin, state = self.machine("x", {"x": [150.0, 1.2, 10.0]})
+        kin.home(state.homing)
+        self.assertEqual(len(self.rehomes(state)), 2)
+        # 10 mm back from the stop, then only the 1.2 mm that touch travelled.
+        self.assertEqual(self.targets(obj), [[10.0, None, None], [1.2, None, None], [5.0, None, None]])
+        self.assertEqual(obj.last["x"]["confirm_travels_mm"], (150.0, 1.2, 10.0))
+        self.assertEqual(obj.cruise_suspended, set())
+        self.assertIn("Touches travelled 150.00/1.20/10.00 mm", state.notices[0])
+
+    def test_two_false_triggers_in_one_home_are_recovered(self):
+        obj, kin, state = self.machine("x", {"x": [90.0, 2.0, 70.0, 3.0, 10.0]})
+        kin.home(state.homing)
+        self.assertEqual(self.targets(obj),
+                         [[10.0, None, None], [2.0, None, None], [10.0, None, None],
+                          [3.0, None, None], [5.0, None, None]])
+        self.assertIn("Touches travelled 90.00/2.00/70.00/3.00/10.00 mm", state.notices[0])
+
+    def test_first_touch_near_its_start_backs_off_behind_that_start(self):
+        # A first touch after 5 mm (a G28 from the 5 mm final back-off) could be a
+        # home that began on the stop and triggered 5 mm late. Backing off 15 mm
+        # puts the next touch past the start of its move either way.
+        obj, kin, state = self.machine("x", {"x": [5.0, 15.0]})
+        kin.home(state.homing)
+        self.assertEqual(self.targets(obj), [[15.0, None, None], [5.0, None, None]])
+        self.assertEqual(obj.last["x"]["confirm_dist_mm"], 10.0)
+        self.assertEqual(state.notices, [])
+        self.assertEqual(state.budgets, [330.0 - 5.0 + 15.0])
+        # From the confirmation distance on, the plain back-off.
+        obj, kin, state = self.machine("x", {"x": [10.0, 10.0]})
+        kin.home(state.homing)
+        self.assertEqual(self.targets(obj)[0], [10.0, None, None])
+        # After a false first trigger the further back-off ends where it did
+        # before: the confirmation distance behind where the home began.
+        obj, kin, state = self.machine("x", {"x": [1.1, 160.0, 10.0]})
+        kin.home(state.homing)
+        self.assertEqual(self.targets(obj), [[11.1, None, None], [10.0, None, None], [5.0, None, None]])
+        # A later candidate gets the plain distance, whatever it travelled.
+        obj, kin, state = self.machine("x", {"x": [150.0, 30.0, 10.0]})
+        kin.home(state.homing)
+        self.assertEqual(self.targets(obj)[:2], [[10.0, None, None], [10.0, None, None]])
+
+    def test_home_that_started_on_the_stop_is_confirmed_by_a_repeated_short_touch(self):
+        # Resting on the stop the first trigger comes 2 mm late, with the belts
+        # wound up. The back-off of 12 mm leaves the carriage 10 mm from the
+        # stop, and every touch from there stops after 10 mm.
+        obj, kin, state = self.machine("x", {"x": [2.0, 10.0, 10.1]})
+        with self.assertLogs(level="INFO") as logs:
+            kin.home(state.homing)
+        self.assertEqual(self.targets(obj), [[12.0, None, None], [10.0, None, None], [5.0, None, None]])
+        self.assertIs(obj.last["x"]["stop_confirmed"], True)
+        self.assertEqual(obj.last["x"]["confirm_travels_mm"], (2.0, 10.0, 10.1))
+        # Every touch was on the stop: nothing to tell the user to fix.
+        self.assertEqual(state.notices, [])
+        self.assertIn("accel_homing: X began on its stop: the first trigger came late, and two touches "
+                      "from one start then stopped at the same place (travels 2.00/10.00/10.10 mm). "
+                      "Stop confirmed", [r.getMessage() for r in logs.records])
+        # Wound up further, the same.
+        obj, kin, state = self.machine("x", {"x": [6.0, 10.0, 10.0]})
+        kin.home(state.homing)
+        self.assertEqual(self.targets(obj), [[16.0, None, None], [10.0, None, None], [5.0, None, None]])
+        self.assertEqual(state.notices, [])
+
+    def test_start_of_move_triggers_in_a_row_are_repeated_from_the_same_start(self):
+        obj, kin, state = self.machine("x", {"x": [150.0, 1.2, 1.3, 10.0]})
+        kin.home(state.homing)
+        self.assertEqual(self.targets(obj), [[10.0, None, None], [1.2, None, None], [1.3, None, None],
+                                             [5.0, None, None]])
+        self.assertIs(obj.last["x"]["stop_confirmed"], True)
+        self.assertEqual(len(state.notices), 1)
+        # A stray short touch that was not repeated is a false trigger and is reported.
+        obj, kin, state = self.machine("x", {"x": [150.0, 7.0, 10.0]})
+        kin.home(state.homing)
+        self.assertEqual(len(state.notices), 1)
+        obj, kin, state = self.machine("x", {"x": [150.0, 6.0, 8.0, 8.1]})
+        kin.home(state.homing)
+        self.assertEqual(len(state.notices), 1)
+
+    def test_short_touch_rules_one_by_one(self):
+        # Start of the move ends at 5 mm here (1 mm of ramp + 40 ms at 100 mm/s).
+        def run(script, extras=None):
+            obj, kin, state = self.machine("x", {"x": script}, extras={"x": extras} if extras else None)
+            try:
+                kin.home(state.homing)
+            except CommandError as exc:
+                return str(exc), self.targets(obj)
+            return len(self.rehomes(state)), self.targets(obj)[:-1]
+
+        # A repeat counts only when the repeating touch itself is past the start.
+        self.assertIn("stop not confirmed", run([150.0, 5.1, 4.0, 4.0, 4.0, 4.0])[0])
+        # A touch past the start is not confirmed by one inside it.
+        self.assertEqual(run([150.0, 4.0, 5.2, 5.3]),
+                         (3, [[10.0, None, None], [4.0, None, None], [5.2, None, None]]))
+        # Any earlier touch from the same start counts, not only the last one.
+        self.assertEqual(run([150.0, 7.0, 1.2, 7.3])[0], 3)
+        # A new candidate forgets the short touches of the old start.
+        self.assertEqual(run([150.0, 7.0, 60.0, 7.5, 7.5]),
+                         (4, [[10.0, None, None], [7.0, None, None], [10.0, None, None], [7.5, None, None]]))
+        # The window around a short touch has both sides.
+        self.assertEqual(run([150.0, 8.0, 5.5, 5.5])[0], 3)
+        self.assertEqual(run([150.0, 6.0, 8.4, 8.4])[0], 3)
+        # Steps lost by the short touch itself lengthen its repeat, not those of the candidate.
+        push = {"post_trigger_mm": 1.9}
+        self.assertEqual(run([150.0, 6.0, 7.6], [{}, push, {}])[0], 2)
+        self.assertEqual(run([150.0, 6.0, 7.6, 7.6], [push, {}, {}, {}])[0], 3)
+        # A touch that ran past becomes the candidate: its own push counts from then on.
+        self.assertEqual(run([130.0, 55.0, 12.0, 10.0], [{"post_trigger_mm": 1.4}, {}, {}, {}])[0], 3)
+        self.assertEqual(run([130.0, 55.0, 12.0], [{}, {"post_trigger_mm": 1.4}, {}])[0], 2)
+
+    def test_repeat_at_the_start_of_the_move_confirms_nothing(self):
+        # Start-of-move false triggers repeat at the same travel (5 Dec: 1.1 and 1.0 mm).
+        self.assertEqual(make_homing().homing_accel, 5000.0)    # 1 mm of ramp + 40 ms = 5 mm
+        obj, kin, state = self.machine("x", {"x": [150.0, 3.0, 3.0, 3.0, 3.0, 3.0]})
+        with self.assertRaisesRegex(CommandError, "X stop not confirmed: 6 touches"):
+            kin.home(state.homing)
+        obj, kin, state = self.machine("x", {"x": [150.0, 5.0, 5.0, 5.0, 5.0, 5.0]})
+        with self.assertRaisesRegex(CommandError, "X stop not confirmed"):
+            kin.home(state.homing)
+        obj, kin, state = self.machine("x", {"x": [150.0, 5.1, 5.1]})
+        kin.home(state.homing)
+        self.assertIs(obj.last["x"]["stop_confirmed"], True)
+
+    def test_step_history_decides_what_is_the_start_of_the_move(self):
+        accelerating, steady = {"steady_before_trigger": False}, {"steady_before_trigger": True}
+        # Steady steps before a short touch count, wherever the estimate puts the ramp.
+        obj, kin, state = self.machine("x", {"x": [150.0, 4.0, 4.0]}, extras={"x": [{}, steady, steady]})
+        kin.home(state.homing)
+        self.assertEqual(self.targets(obj), [[10.0, None, None], [4.0, None, None], [5.0, None, None]])
+        # A short touch while the move accelerated is the start of the move: never remembered.
+        obj, kin, state = self.machine("x", {"x": [150.0, 8.0, 8.0, 8.0, 8.0, 8.0]},
+                                       extras={"x": [{}] + [accelerating] * 5})
+        with self.assertRaisesRegex(CommandError, "X stop not confirmed"):
+            kin.home(state.homing)
+        self.assertEqual(obj.confirm_extra, {})
+
+    def test_touch_at_the_stop_that_still_accelerated_lengthens_the_back_off(self):
+        # Input shaping, or a planner limit the plugin cannot see, stretches the
+        # ramp: the touch finds the stop again but proves nothing. The axis then
+        # comes from 30 ms of travel further back, and keeps doing so.
+        accelerating, steady = {"steady_before_trigger": False}, {"steady_before_trigger": True}
+        obj, kin, state = self.machine("x", {"x": [150.0, 10.0, 13.0]},
+                                       extras={"x": [{}, accelerating, steady]})
+        with self.assertLogs(level="INFO") as logs:
+            kin.home(state.homing)
+        self.assertEqual(self.targets(obj), [[10.0, None, None], [13.0, None, None], [5.0, None, None]])
+        self.assertEqual(obj.confirm_extra, {"x": 3.0})
+        self.assertEqual(obj.last["x"]["confirm_dist_mm"], 13.0)
+        self.assertEqual(state.notices, [])    # no trigger was away from the stop
+        self.assertIn("accel_homing: X confirmation touch was still accelerating at the stop; its "
+                      "back-off is 13.00 mm until restart (was 10.00 mm)",
+                      [r.getMessage() for r in logs.records])
+        self.assertEqual(obj._confirm_distance("x", obj.rails_by_axis["x"]), 13.0)
+        self.assertEqual([round(b, 3) for b in state.budgets], [190.0, 193.0])
+        # The next G28 of that axis starts with the longer back-off.
+        later, later_kin, later_state = self.machine("x", {"x": [150.0, 13.0]})
+        later.confirm_extra["x"] = 3.0
+        later_kin.home(later_state.homing)
+        self.assertEqual(self.targets(later)[0], [13.0, None, None])
+        self.assertEqual(len(self.rehomes(later_state)), 1)
+        # Twice too short: it grows twice. A slow axis grows by 2 mm at least.
+        obj, kin, state = self.machine("x", {"x": [150.0, 10.0, 13.0, 16.0]},
+                                       extras={"x": [{}, accelerating, accelerating, steady]})
+        kin.home(state.homing)
+        self.assertEqual(obj.confirm_extra, {"x": 6.0})
+        obj, kin, state = self.machine("x", {"x": [150.0, 10.0, 12.0]}, speed=40.0,
+                                       extras={"x": [{}, accelerating, steady]})
+        kin.home(state.homing)
+        self.assertEqual(obj.confirm_extra, {"x": 2.0})
+        # It never ends: the error names the cause.
+        obj, kin, state = self.machine("x", {"x": [150.0, 10.0, 13.0, 16.0, 19.0, 22.0]},
+                                       extras={"x": [{}] + [accelerating] * 5})
+        with self.assertRaisesRegex(CommandError, r"from the 25\.0 mm confirmation distance within "
+                                                  r"1\.5 mm at steady speed\..*or the touches still "
+                                                  r"accelerated at the stop \(raise confirm_dist\)"):
+            kin.home(state.homing)
+        # It grows five times at most until restart: more room would not help.
+        self.assertEqual(obj.confirm_extra, {"x": 15.0})
+        rail = obj.rails_by_axis["x"]
+        self.assertEqual(obj._lengthen_confirmation("x", rail, 25.0), 25.0)
+        self.assertEqual(obj.confirm_extra, {"x": 15.0})
+        # A short touch repeated while the move accelerated proves nothing and
+        # lengthens nothing; the next steady one at that place confirms.
+        obj, kin, state = self.machine("x", {"x": [150.0, 8.0, 8.0, 8.0]},
+                                       extras={"x": [{}, steady, accelerating, steady]})
+        kin.home(state.homing)
+        self.assertEqual(self.targets(obj)[:3], [[10.0, None, None], [8.0, None, None], [8.0, None, None]])
+        self.assertEqual(obj.confirm_extra, {})
+
+    def test_agreement_window_is_the_second_touch_tolerance(self):
+        for travel, confirmed in ((10.0 - TOLERANCE, True), (10.0 + TOLERANCE, True),
+                                  (10.0 - TOLERANCE - 0.01, False), (10.0 + TOLERANCE + 0.01, False)):
+            with self.subTest(travel=travel):
+                obj, kin, state = self.machine("x", {"x": [150.0, travel, 10.0]})
+                kin.home(state.homing)
+                self.assertEqual(len(self.rehomes(state)), 1 if confirmed else 2)
+
+    def test_steps_lost_against_the_stop_lengthen_the_window_by_that_push(self):
+        # 1.9 mm commanded into the stop after contact, 1.6 mm of it lost: the
+        # next approach is that much longer. Not more than the tolerance again.
+        for push, travel, confirmed in ((1.9, 11.6, True), (1.9, 13.0, True), (1.9, 13.01, False),
+                                        (0.3, 11.79, True), (0.3, 11.81, False), (None, 11.6, False),
+                                        (-1.0, 11.6, False), (float("nan"), 11.6, False)):
+            with self.subTest(push=push, travel=travel):
+                obj, kin, state = self.machine("x", {"x": [175.0, travel, 10.0]},
+                                               extras={"x": [{"post_trigger_mm": push}, {}, {}]})
+                kin.home(state.homing)
+                self.assertEqual(len(self.rehomes(state)), 1 if confirmed else 2)
+        # The margin before a cruise threshold is blamed grows by the same push.
+        obj, kin, state = self.machine("x", {"x": [179.79, 14.4, 10.0]}, extras={"x": [
+            dict(CRUISE, onset_g=4.62, post_trigger_mm=1.4), {}, {}]})
+        kin.home(state.homing)
+        self.assertEqual(obj.cruise_suspended, set())
+        obj, kin, state = self.machine("x", {"x": [179.79, 14.41, 10.0]}, extras={"x": [
+            dict(CRUISE, onset_g=4.62, post_trigger_mm=1.4), {}, {}]})
+        kin.home(state.homing)
+        self.assertEqual(obj.cruise_suspended, {"x"})
+
+    def test_missing_travel_is_never_a_confirmation(self):
+        obj, kin, state = self.machine("x", {"x": [150.0, None, 10.0]})
+        kin.home(state.homing)
+        self.assertEqual(len(self.rehomes(state)), 2)
+        self.assertEqual(self.targets(obj)[:2], [[10.0, None, None], [10.0, None, None]])
+        self.assertEqual(obj.last["x"]["confirm_travels_mm"], (150.0, None, 10.0))
+
+    def test_never_agreeing_touches_stop_homing_without_a_final_back_off(self):
+        obj, kin, state = self.machine("x", {"x": [150.0, 40.0, 41.0, 42.0, 43.0, 44.0, 10.0]})
+        with self.assertRaisesRegex(
+                CommandError, r"X stop not confirmed: 6 touches travelled "
+                              r"150\.00/40\.00/41\.00/42\.00/43\.00/44\.00 mm and none repeated an "
+                              r"earlier trigger from the 10\.0 mm confirmation distance within 1\.5 mm "
+                              r"at steady speed\. Either the trigger keeps firing away from the stop "
+                              r".* or steps are lost against the stop \(lower homing_speed\), or the "
+                              r"touches still accelerated at the stop \(raise confirm_dist\)"):
+            kin.home(state.homing)
+        self.assertEqual(len(self.rehomes(state)), plugin.MAX_CONFIRM_REHOMES)
+        self.assertNotIn([5.0, None, None], self.targets(obj))
+        self.assertIsNone(obj.ordinary_home)
+        self.assertNotIn("stop_confirmed", obj.last["x"])
+
+    def test_confirmation_touch_is_not_given_a_whole_rail_to_miss_the_stop(self):
+        # 300 mm rail, travel_margin 1.1: 330 mm for the first touch. A touch
+        # that follows has what the earlier ones left, plus its own back-off.
+        obj, kin, state = self.machine("x", {"x": [150.0, 10.0]})
+        kin.home(state.homing)
+        self.assertEqual(state.budgets, [330.0 - 150.0 + 10.0])
+        self.assertEqual(obj.last["x"]["confirm_travels_mm"], (150.0, 10.0))
+        obj, kin, state = self.machine("x", {"x": [130.35, 54.65, 10.0]})
+        kin.home(state.homing)
+        self.assertEqual([round(b, 3) for b in state.budgets], [209.65, 165.0])
+        # A short touch returns to its start: the same room again.
+        obj, kin, state = self.machine("x", {"x": [150.0, 1.2, 10.0]})
+        kin.home(state.homing)
+        self.assertEqual([round(b, 3) for b in state.budgets], [190.0, 190.0])
+        # Never less than a second touch gets: twice the distance and 3 mm.
+        obj, kin, state = self.machine("x", {"x": [325.0, 10.0]})
+        kin.home(state.homing)
+        self.assertEqual(state.budgets, [23.0])
+        # An unknown travel gives the whole rail back.
+        obj, kin, state = self.machine("x", {"x": [None, 150.0, 10.0]})
+        kin.home(state.homing)
+        self.assertEqual(state.budgets, [None, None])
+        # Each axis has its own, and none is left for the next axis or G28.
+        obj, kin, state = self.machine("xy", {"x": [150.0, 10.0], "y": [100.0, 10.0]},
+                                       through_home_rails=True)
+        seen = []
+        state.on_first = lambda axis: seen.append(dict(obj.ordinary_home.get("travel_budget", {})))
+        kin.home(state.homing)
+        self.assertEqual(state.budgets, [190.0, 240.0])
+        self.assertEqual(seen, [{}, {}])
+
+    def test_positive_direction_backs_off_toward_lower_values(self):
+        obj, kin, state = self.machine("x", {"x": [150.0, 10.0]}, positive=True)
+        kin.home(state.homing)
+        self.assertEqual(self.rehomes(state)[0][1][0], 300.0 - 1.5 * 300.0)
+        self.assertEqual(self.targets(obj), [[290.0, None, None], [295.0, None, None]])
+
+    def test_zero_disables_and_keeps_a_single_touch(self):
+        obj, kin, state = self.machine("x", {"x": [1.0]}, options={"confirm_dist": "0"})
+        kin.home(state.homing)
+        self.assertEqual(self.rehomes(state), [])
+        self.assertEqual(obj.toolhead.moves, [([5.0, None, None], 100.0)])
+        self.assertNotIn("stop_confirmed", obj.last["x"])
+
+    def test_axis_override_confirms_only_that_axis(self):
+        obj, kin, state = self.machine("xy", {"x": [150.0], "y": [150.0, 10.0]},
+                                       options={"x_confirm_dist": "0"})
+        kin.home(state.homing)
+        self.assertEqual([call[0] for call in self.rehomes(state)], ["y"])
+
+    def test_klipper_second_touch_that_ran_already_confirms(self):
+        obj, kin, state = self.machine("x", {"x": [150.0]}, retract=5.0, extras={"x": [{"pass": 2}]})
+        kin.home(state.homing)
+        self.assertEqual(self.rehomes(state), [])
+
+    def test_second_pass_without_a_retract_is_still_confirmed(self):
+        # A Kalico rail min_home_dist re-home has two passes but checks only a minimum.
+        obj, kin, state = self.machine("x", {"x": [150.0, 10.0]}, extras={"x": [{"pass": 2}, {}]})
+        kin.home(state.homing)
+        self.assertEqual(len(self.rehomes(state)), 1)
+
+    def test_rail_with_klipper_second_touch_keeps_min_home_dist(self):
+        obj, kin, state = self.machine("x", {"x": [3.0, 150.0]}, retract=5.0,
+                                       options={"min_home_dist": "10"},
+                                       extras={"x": [{"pass": 2}, {"pass": 2}]})
+        kin.home(state.homing)
+        self.assertEqual(len(self.rehomes(state)), 1)
+        self.assertNotIn("stop_confirmed", obj.last["x"])
+        # The min_home_dist re-home gets no settle dwell and no seek budget.
+        self.assertNotIn(obj.baseline_time, obj.toolhead.dwells)
+        self.assertEqual(state.budgets, [None])
+
+    def test_retract_without_a_second_touch_is_confirmed(self):
+        # Kalico with use_sensorless_homing only retracts; the home had one pass.
+        for extra in ({}, {"pass": 1}, {"pass": None}):
+            with self.subTest(extra=extra):
+                obj, kin, state = self.machine("x", {"x": [150.0, 10.0]}, retract=5.0,
+                                               extras={"x": [extra, {}]})
+                kin.home(state.homing)
+                self.assertEqual(len(self.rehomes(state)), 1)
+                self.assertIs(obj.last["x"]["stop_confirmed"], True)
+
+    def test_distance_covers_the_ramp_min_home_dist_and_kalico_rail_settings(self):
+        obj, _kin, _state = self.machine("x")
+        rail = obj.rails_by_axis["x"]
+        self.assertEqual(obj._start_of_move("x", rail), 1.0 + 4.0)
+        self.assertEqual(obj._confirm_distance("x", rail), 10.0)
+        # 150 mm/s at 1000 mm/s^2: 11.25 mm of ramp, 40 ms after it in which a
+        # trigger may be the start, the 10 ms the speed is read over, and 2 mm.
+        obj.homing_accel = 1000.0
+        rail.info = rail.info._replace(speed=150.0)
+        self.assertAlmostEqual(obj._start_of_move("x", rail), 11.25 + 6.0)
+        self.assertAlmostEqual(obj._confirm_distance("x", rail), 11.25 + 6.0 + 1.5 + 2.0)
+        # No cap: the live toolhead acceleration decides.
+        obj.homing_accel = 0.0
+        obj.toolhead.accel = 500.0
+        self.assertAlmostEqual(obj._confirm_distance("x", rail), 22.5 + 6.0 + 1.5 + 2.0)
+        # The speed never exceeds max_velocity (500 mm/s in the harness).
+        rail.info = rail.info._replace(speed=900.0)
+        self.assertAlmostEqual(obj._confirm_distance("x", rail), 250.0 + 20.0 + 5.0 + 2.0)
+        rail.info = rail.info._replace(speed=100.0)
+        obj.homing_accel, obj.toolhead.accel = 5000.0, 20000.0
+        obj.min_home_dist["x"] = 25.0
+        self.assertEqual(obj._confirm_distance("x", rail), 25.0)
+        obj.min_home_dist["x"] = 0.0
+        obj.confirm_dist["x"] = 30.0
+        self.assertEqual(obj._confirm_distance("x", rail), 30.0)
+        # What an earlier home added for this axis comes on top.
+        obj.confirm_extra["x"] = 3.0
+        self.assertEqual(obj._confirm_distance("x", rail), 33.0)
+        obj.confirm_dist["x"] = 0.0
+        self.assertEqual(obj._confirm_distance("x", rail), 0.0)
+
+    def test_kalico_rail_acceleration_and_min_home_dist_lengthen_the_approach(self):
+        # Kalico replaces the acceleration limit with the rail's own, lower or higher.
+        kalico = types.SimpleNamespace(accel=400.0, **info(speed=100.0, retract=0.0)._asdict())
+        obj, _kin, _state = self.machine("x", homing_info=kalico)
+        rail = obj.rails_by_axis["x"]
+        self.assertEqual(obj._homing_ramp("x", rail), (100.0, 400.0))
+        self.assertAlmostEqual(obj._confirm_distance("x", rail), 12.5 + 4.0 + 1.0 + 2.0)
+        kalico.accel = 9000.0
+        self.assertEqual(obj._homing_ramp("x", rail), (100.0, 9000.0))
+        for odd in (None, 0.0, -1.0, float("nan"), "fast"):
+            kalico.accel = odd
+            self.assertEqual(obj._homing_ramp("x", rail), (100.0, 5000.0))
+        # A rail min_home_dist would re-home a shorter approach itself.
+        kalico.min_home_dist = 20.0
+        self.assertAlmostEqual(obj._confirm_distance("x", rail), 20.0 + TOLERANCE)
+
+    def test_kalico_limited_kinematics_cap_the_axis_acceleration(self):
+        obj, kin, _state = self.machine("xy")
+        x_rail, y_rail = obj.rails_by_axis["x"], obj.rails_by_axis["y"]
+        self.assertEqual(obj._homing_ramp("y", y_rail), (100.0, 5000.0))
+        # limited_corexy: max_x_accel / max_y_accel, the lower of it and the live limit.
+        kin.max_x_accel, kin.max_y_accel, kin.scale_per_axis = 20000.0, 600.0, False
+        self.assertEqual(obj._homing_ramp("x", x_rail), (100.0, 5000.0))
+        self.assertEqual(obj._homing_ramp("y", y_rail), (100.0, 600.0))
+        self.assertAlmostEqual(obj._confirm_distance("y", y_rail), 100.0 * 100.0 / 1200.0 + 4.0 + 1.0 + 2.0)
+        # scale_xy_accel: scaled with the live limit; never more than either kinematics applies.
+        kin.scale_per_axis = True
+        self.assertAlmostEqual(obj._homing_ramp("y", y_rail)[1], 5000.0 * 600.0 / (20000.0 ** 2 + 600.0 ** 2) ** 0.5)
+        # limited_cartesian: max_accels and max_velocities per axis.
+        del kin.max_x_accel, kin.max_y_accel
+        kin.max_accels, kin.max_velocities, kin.scale_per_axis = [9000.0, 1200.0, 100.0], [300.0, 60.0, 20.0], False
+        self.assertEqual(obj._homing_ramp("x", x_rail), (100.0, 5000.0))
+        self.assertEqual(obj._homing_ramp("y", y_rail), (60.0, 1200.0))
+        # Anything else there is ignored.
+        for odd in ([None, 600.0], ["fast", 1.0], [0.0, -1.0], [float("nan"), 1.0], None, 7):
+            kin.max_accels = odd
+            self.assertEqual(obj._homing_ramp("y", y_rail)[1], 5000.0)
+
+    def test_status_shows_the_distance_each_axis_really_backs_off(self):
+        def status(obj):
+            lines = []
+            obj.cmd_STATUS(types.SimpleNamespace(respond_info=lines.append))
+            return [line for line in lines if "confirmation touch" in line]
+
+        tail = (" (a home counts once a touch from this far away stops at the same place again,"
+                " within 1.5 mm; 0 disables)")
+        obj, _kin, _state = self.machine("xy", options={"y_confirm_dist": "0"})
+        self.assertEqual(status(obj), ["accel_homing: confirmation touch X 10 mm, Y off" + tail])
+        obj, _kin, _state = self.machine("xy", speed=150.0, options={"homing_accel": "1000"})
+        self.assertEqual(status(obj), ["accel_homing: confirmation touch X 20.75 mm, Y 20.75 mm" + tail])
+        obj, _kin, _state = self.machine("x", retract=5.0)
+        self.assertEqual(status(obj), ["accel_homing: confirmation touch X 10 mm unless Klipper's own "
+                                       "second touch ran (homing_retract_dist), Y 10 mm" + tail])
+        # Before the rails are known, the configured value.
+        self.assertEqual(status(make_homing()), ["accel_homing: confirmation touch X 10 mm, Y 10 mm" + tail])
+
+    def test_min_home_dist_lengthens_the_confirmation_back_off(self):
+        obj, kin, state = self.machine("x", {"x": [150.0, 25.0]}, options={"min_home_dist": "25"})
+        kin.home(state.homing)
+        self.assertEqual(obj.toolhead.moves[0][0], [25.0, None, None])
+        self.assertEqual(obj.last["x"]["confirm_dist_mm"], 25.0)
+
+    def test_back_off_outside_the_rail_raises_before_any_move(self):
+        obj, kin, state = self.machine("x", {"x": [3.0]}, bounds=(0.0, 8.0))
+        with self.assertRaisesRegex(CommandError, "out of range"):
+            kin.home(state.homing)
+        self.assertEqual(obj.toolhead.moves, [])
+        self.assertEqual(self.rehomes(state), [])
+
+    def test_workflow_session_is_never_confirmed(self):
+        for name, value in (("session", object()), ("in_home", True)):
+            with self.subTest(suppressed_by=name):
+                obj, kin, state = self.machine("x", {"x": [3.0]})
+                setattr(obj.workflows, name, value)
+                kin.home(state.homing)
+                self.assertEqual(self.rehomes(state), [])
+        obj, kin, state = self.machine("x", {"x": [3.0]})
+        obj.noise_session = object()
+        kin.home(state.homing)
+        self.assertEqual(self.rehomes(state), [])
+
+    def test_confirmation_back_off_is_capped_waited_for_and_stops_on_cancel(self):
+        obj, kin, state = self.machine("x", {"x": [150.0, 10.0]})
+        kin.home(state.homing)
+        # Back-off and final release each run under the homing acceleration cap.
+        self.assertEqual(obj.toolhead.accel_log, [5000.0, 20000.0, 5000.0, 20000.0])
+        self.assertEqual(len(obj.toolhead.waits), 2)
+        # Motors switched off while the cap is being set: nothing moves.
+        obj, kin, state = self.machine("x", {"x": [150.0, 10.0]})
+        capped = obj.toolhead.set_max_velocities
+
+        def cancel_while_capping(velocity, accel, scv, mcr):
+            capped(velocity, accel, scv, mcr)
+            if accel == 5000.0:
+                obj._cancel_pending_operations()
+
+        obj.toolhead.set_max_velocities = cancel_while_capping
+        with self.assertRaisesRegex(CommandError, "re-home was interrupted"):
+            kin.home(state.homing)
+        self.assertEqual(obj.toolhead.moves, [])
+        self.assertEqual(obj.toolhead.accel, 20000.0)
+        # Cancelled during the back-off move: the axis is not homed again.
+        obj, kin, state = self.machine("x", {"x": [150.0, 10.0]})
+        move = obj.toolhead.manual_move
+
+        def cancel_while_moving(coord, speed):
+            move(coord, speed)
+            obj._cancel_pending_operations()
+
+        obj.toolhead.manual_move = cancel_while_moving
+        with self.assertRaisesRegex(CommandError, "re-home was interrupted"):
+            kin.home(state.homing)
+        self.assertEqual(self.rehomes(state), [])
+
+    def test_console_failure_does_not_fail_the_home(self):
+        obj, kin, state = self.machine("x", {"x": [130.0, 55.0, 10.0]})
+
+        def broken(message):
+            raise RuntimeError("console gone")
+
+        obj.fake_printer.objects["gcode"].respond_info = broken
+        with self.assertLogs(level="ERROR"):
+            kin.home(state.homing)
+        self.assertIs(obj.last["x"]["stop_confirmed"], True)
+
+    def test_notice_names_a_heading_of_the_troubleshooting_guide(self):
+        import os
+        obj, kin, state = self.machine("x", {"x": [130.0, 55.0, 10.0]})
+        kin.home(state.homing)
+        heading = state.notices[0].split("see '")[1].split("'")[0]
+        guide = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                             "docs", "guide", "troubleshooting.md")
+        with open(guide, encoding="utf-8") as handle:
+            self.assertIn("### " + heading, handle.read().splitlines())
+
+    def test_cancel_or_shutdown_during_the_confirmation_is_reported(self):
+        for cancel in ("motor_off", "shutdown"):
+            with self.subTest(cancel=cancel):
+                obj, kin, state = self.machine("x", {"x": [150.0, 10.0]})
+                state.on_rehome = (obj._cancel_pending_operations if cancel == "motor_off" else
+                                   lambda: setattr(obj.printer, "is_shutdown", lambda: True))
+                with self.assertRaisesRegex(CommandError, "re-home was interrupted"):
+                    kin.home(state.homing)
+                self.assertEqual(len(obj.toolhead.moves), 1)
+                self.assertNotIn("stop_confirmed", obj.last["x"])
+
+    def test_unaccepted_confirmation_touch_raises(self):
+        obj, kin, state = self.machine("x", {"x": [150.0, 10.0]}, reasons={"x": ["impact", "pressed"]})
+        with self.assertRaisesRegex(CommandError, "X re-home was not accepted"):
+            kin.home(state.homing)
+
+    def test_unaccepted_first_home_is_still_confirmed(self):
+        obj, kin, state = self.machine("x", {"x": [0.3, 10.0]}, reasons={"x": ["pressed", "impact"]})
+        kin.home(state.homing)
+        self.assertEqual(len(self.rehomes(state)), 1)
+        self.assertIs(obj.last["x"]["stop_confirmed"], True)
+
+    def test_each_axis_is_confirmed_before_the_next_one_homes(self):
+        obj, kin, state = self.machine("xy", {"x": [130.0, 55.0, 10.0], "y": [150.0, 10.0]},
+                                       through_home_rails=True)
+        kin.home(state.homing)
+        # Y, and any Z homed by the same call, never starts from an unconfirmed X.
+        self.assertEqual(state.order, [("x", 0), ("x", 1), ("x", 2), ("y", 0), ("y", 1)])
+        self.assertEqual(obj.toolhead.moves[-1][0], [5.0, 5.0, None])
+        # The hook is gone, nothing is confirmed twice and no budget is left behind.
+        self.assertNotIn("home_rails", vars(state.homing))
+        self.assertEqual(len(state.calls), 5)
+
+    def test_cancellation_between_two_axes_stops_the_verification(self):
+        obj, kin, state = self.machine("xy", {"x": [150.0, 10.0], "y": [150.0]},
+                                       through_home_rails=True)
+        inner = obj.kinematics_home
+
+        def home(homing):
+            homing.home_rails([obj.rails_by_axis["x"]], None, None)
+            obj._cancel_pending_operations()    # motors switched off between X and Y
+            homing.home_rails([obj.rails_by_axis["y"]], None, None)
+            return inner
+
+        obj.kinematics_home = home
+        kin.home(state.homing)
+        self.assertEqual(state.order, [("x", 0), ("x", 1), ("y", 0)])
+        self.assertEqual(len(obj.toolhead.moves), 1)    # the X back-off; nothing after the cancel
+
+    def test_min_home_dist_alone_is_also_judged_before_the_next_axis(self):
+        obj, kin, state = self.machine("xy", {"x": [3.0, 150.0], "y": [150.0]}, through_home_rails=True,
+                                       options={"confirm_dist": "0", "min_home_dist": "10"})
+        kin.home(state.homing)
+        self.assertEqual(state.order, [("x", 0), ("x", 1), ("y", 0)])
+        self.assertEqual(state.budgets, [None])
+        self.assertNotIn("stop_confirmed", obj.last["x"])
+
+    def test_hook_is_removed_after_an_error_and_restores_an_own_attribute(self):
+        obj, kin, state = self.machine("x", {"x": [150.0, 40.0, 41.0, 42.0, 43.0, 44.0]},
+                                       through_home_rails=True)
+        with self.assertRaises(CommandError):
+            kin.home(state.homing)
+        self.assertNotIn("home_rails", vars(state.homing))
+        self.assertIsNone(obj.ordinary_home)
+        obj, kin, state = self.machine("x", {"x": [150.0, 10.0]}, through_home_rails=True)
+        own = state.homing.home_rails
+        state.homing.home_rails = own
+        kin.home(state.homing)
+        self.assertIs(vars(state.homing)["home_rails"], own)
+
+    def test_homing_object_that_refuses_the_hook_is_confirmed_after_all_axes(self):
+        obj, kin, state = self.machine("xy", {"x": [150.0, 10.0], "y": [150.0, 10.0]},
+                                       through_home_rails=True)
+        plain = type(state.homing)
+
+        class Slotted(plain):
+            __slots__ = ()
+
+            def __setattr__(self, name, value):
+                raise RuntimeError("no attributes here")
+
+        homing = Slotted()
+        self.assertEqual(kin.home(homing), "stock result")
+        self.assertEqual(state.order, [("x", 0), ("y", 0), ("x", 1), ("y", 1)])
+        self.assertIsNone(obj.ordinary_home)
+        self.assertIs(obj.last["x"]["stop_confirmed"], True)
+
+    def test_homing_object_without_home_rails_fails_before_any_move(self):
+        obj, kin, state = self.machine("x", {"x": [150.0]})
+        with self.assertRaisesRegex(CommandError, "X cannot be confirmed: this homing code offers "
+                                                  "no home_rails"):
+            kin.home(object())
+        self.assertEqual(obj.toolhead.moves, [])
+        self.assertIsNone(obj.ordinary_home)
+        # With nothing to verify such an object homes as before.
+        obj, kin, state = self.machine("x", {"x": [150.0]}, options={"confirm_dist": "0"})
+        self.assertEqual(kin.home(object()), "stock result")
+        self.assertEqual(self.targets(obj), [[5.0, None, None]])
+
+    def test_nested_kinematics_home_invalidates_the_outer_confirmation(self):
+        obj, kin, state = self.machine("x", {"x": [150.0, 150.0]})
+        inner, nested = obj.kinematics_home, []
+
+        def home(homing):
+            result = inner(homing)
+            if not nested:
+                nested.append(True)
+                kin.home(homing)   # for example a homing override that homes again
+            return result
+
+        obj.kinematics_home = home
+        kin.home(state.homing)
+        # As for the final back-off: a home inside a home is left to its owner.
+        self.assertEqual(state.homes["x"], 2)
+        self.assertEqual(self.rehomes(state), [])
+        self.assertEqual(obj.toolhead.moves, [])
+
+
+class SteadyBeforeTriggerTests(unittest.TestCase):
+    """Whether a trigger came after the acceleration ramp, from the step history."""
+
+    STEP = 0.0125
+
+    def attempt(self, speed=100.0, accel=2000.0, start=10.0, steppers=1):
+        ramp = speed / accel
+
+        def position(when):
+            t = max(when - start, 0.0)
+            travelled = 0.5 * accel * t * t if t < ramp else 0.5 * accel * ramp * ramp + speed * (t - ramp)
+            return int(travelled / self.STEP)
+
+        stepper = types.SimpleNamespace(get_past_mcu_position=position, get_step_dist=lambda: self.STEP)
+        return types.SimpleNamespace(steppers=[stepper] * steppers)
+
+    def steady(self, onset, attempt=None, result="impact"):
+        obj = make_homing()
+        return obj._steady_before_trigger(attempt or self.attempt(),
+                                          {"result": result, "onset_time_s": onset})
+
+    def test_trigger_during_and_right_after_the_ramp_is_not_steady(self):
+        # 100 mm/s at 2000 mm/s^2: the ramp ends 50 ms after the start at 10.0 s.
+        for after_start in (0.020, 0.0465, 0.0532, 0.072, 0.085):
+            with self.subTest(after_start=after_start):
+                self.assertIs(self.steady(10.0 + after_start), False)
+
+    def test_trigger_in_steady_travel_is_steady(self):
+        # 40 ms plus the 10 ms window after the ramp reached 95 % of the speed.
+        for after_start in (0.105, 0.125, 1.5):
+            with self.subTest(after_start=after_start):
+                self.assertIs(self.steady(10.0 + after_start), True)
+
+    def test_slow_coarse_steps_are_not_mistaken_for_a_ramp(self):
+        # 21 mm/s with 0.0125 mm steps: 16 or 17 steps in a window, and 16/17 is under 95 %.
+        attempt = self.attempt(speed=21.0, accel=1000.0)
+        verdicts = {self.steady(12.0 + phase * 0.000037, attempt) for phase in range(400)}
+        self.assertEqual(verdicts, {True})
+
+    def test_unknown_when_the_history_cannot_say(self):
+        self.assertIsNone(self.steady(None))
+        self.assertIsNone(self.steady(10.2, result="pressed"))
+        self.assertIsNone(self.steady(10.2, types.SimpleNamespace(steppers=[])))
+        self.assertIsNone(self.steady(10.2, types.SimpleNamespace()))
+        # No steps around the trigger: nothing to compare.
+        self.assertIsNone(self.steady(9.0))
+        broken = types.SimpleNamespace(steppers=[types.SimpleNamespace(
+            get_past_mcu_position=lambda when: 1 / 0, get_step_dist=lambda: self.STEP)])
+        self.assertIsNone(self.steady(10.2, broken))
+
+    def test_record_of_every_homing_move_has_the_verdict(self):
+        obj = make_homing(kin=Kin())
+        endstop = with_endstops(obj)["x"]
+        record = {"axis": "x", "pass": 1, "result": "impact", "onset_time_s": 10.2, "onset_g": 9.0,
+                  "impact_peak_g": 12.0, "noise_pos_g": 1.0, "noise_neg_g": 1.0,
+                  "trigger_after_arm_s": 0.2}
+        attempt = self.attempt()
+        attempt.__dict__.update(endstop=endstop, axis="x", pass_no=1, reason="impact", record=record,
+                                effective_speed=100.0)
+        obj.pending_move = attempt
+        obj._handle_move_end(types.SimpleNamespace(get_mcu_endstops=lambda: [endstop],
+                                                   stepper_positions=[]))
+        self.assertIs(record["steady_before_trigger"], True)
+
+
+class ConfirmPassThresholdTests(unittest.TestCase):
+    def prepared(self, options, context=None, suspended=(), session=None):
+        obj = make_homing(accel=20000.0, options=dict({"homing_accel": 1000}, **options))
+        endstop = with_endstops(obj)["x"]
+        start_session(obj, FakeRail(endstop))
+        if session is not None:
+            obj.workflows.session = session
+            obj._detection_mapping = lambda axis: None
+        move = types.SimpleNamespace(get_mcu_endstops=lambda: [endstop])
+        obj._handle_move_begin(move)
+        obj.ordinary_home = context
+        obj.cruise_suspended.update(suspended)
+        return obj, obj.prepare(endstop, 100.0)
+
+    def test_first_touch_keeps_the_cruise_threshold(self):
+        for context in (None, {"valid": True}, {"valid": True, "verifying": False}):
+            with self.subTest(context=context):
+                _obj, attempt = self.prepared({"x_cruise_threshold": 3.0}, context)
+                self.assertAlmostEqual(attempt.cruise_limit_raw * attempt.count_g, 3.0)
+
+    def test_re_home_and_suspended_axis_use_the_normal_threshold_only(self):
+        for context, suspended in (({"valid": True, "verifying": True}, ()), (None, ("x",))):
+            with self.subTest(context=context, suspended=suspended):
+                obj, attempt = self.prepared({"x_cruise_threshold": 3.0}, context, suspended)
+                self.assertIsNone(attempt.cruise_limit_raw)
+                # Steady travel is still measured for the record.
+                self.assertEqual(attempt.cruise_clock,
+                                 obj.sensor_clock.print_time_to_clock(100.0 + 0.15 + 0.25) & 0xFFFFFFFF)
+
+    def test_suspension_is_per_axis(self):
+        _obj, attempt = self.prepared({"x_cruise_threshold": 3.0}, None, ("y",))
+        self.assertAlmostEqual(attempt.cruise_limit_raw * attempt.count_g, 3.0)
+
+    def test_calibration_tests_its_own_candidate_on_a_suspended_axis(self):
+        # The notice of a suspension says "calibrate X again": that must work
+        # without a restart. Any other session follows the suspension.
+        candidate = mock_cruise = 2.5
+        for mode, expected in (("calibration", candidate), ("test", None)):
+            with self.subTest(mode=mode):
+                obj = make_homing(accel=20000.0, options={"homing_accel": 1000})
+                endstop = with_endstops(obj)["x"]
+                start_session(obj, FakeRail(endstop))
+                obj.workflows.session = {"mode": mode, "state": "running"}
+                obj.workflows.cruise_threshold = lambda axis: mock_cruise
+                obj._detection_mapping = lambda axis: None
+                obj._handle_move_begin(types.SimpleNamespace(get_mcu_endstops=lambda: [endstop]))
+                obj.cruise_suspended.add("x")
+                attempt = obj.prepare(endstop, 100.0)
+                if expected is None:
+                    self.assertIsNone(attempt.cruise_limit_raw)
+                else:
+                    self.assertAlmostEqual(attempt.cruise_limit_raw * attempt.count_g, expected)
+
+    def test_confirmation_touch_seeks_no_further_than_its_budget(self):
+        # 150 mm/s at 1000 mm/s^2 on the 300 mm rail of the harness.
+        full = 100.0 + 330.0 / 150.0 + 0.15 + 0.15
+        for context, deadline in ((None, full), ({"valid": True, "verifying": True}, full),
+                                  ({"valid": True, "verifying": True, "travel_budget": {"x": None}}, full),
+                                  ({"valid": True, "verifying": True, "travel_budget": {"y": 23.0}}, full),
+                                  ({"valid": True, "verifying": False, "travel_budget": {"x": 23.0}}, full),
+                                  ({"valid": True, "verifying": True, "travel_budget": {"x": 500.0}}, full),
+                                  ({"valid": True, "verifying": True, "travel_budget": {"x": 23.0}},
+                                   100.0 + 23.0 / 150.0 + 0.15 + 0.15)):
+            with self.subTest(context=context):
+                _obj, attempt = self.prepared({}, context)
+                self.assertAlmostEqual(attempt.deadline, deadline)
+
+
+if __name__ == "__main__":
+    unittest.main()

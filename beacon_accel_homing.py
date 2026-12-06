@@ -1,8 +1,10 @@
 # Beacon accelerometer X/Y homing endstop for Klipper and Kalico
 #
 # Detects the bump of the toolhead against the X/Y stop with the Beacon's
-# accelerometer and fires the stepper MCU trsync from the host. One touch per
-# home. The homing axis is watched in either direction until the toolhead
+# accelerometer and fires the stepper MCU trsync from the host. One sample over
+# the threshold stops the move, so an ordinary home is confirmed by a second
+# touch from a known distance (confirm_dist; 0 leaves a single touch). The
+# homing axis is watched in either direction until the toolhead
 # travels, then only against the travel (or in a configured direction). A
 # legacy Beacon path recognizes pressed starts from commanded versus measured
 # motion. Legacy configured batch sensors require startup motion proof. Simple
@@ -58,7 +60,14 @@ BASELINE_MAX_SAMPLES = 65536  # bounded pre-arm history, never silently evicted
 IMPACT_WINDOW = 0.015      # s after the onset in which the impact peak is kept
 IDLE_CLEANUP = 3.0         # s, closes a homing session left open by an error
 MAX_SHORT_HOME_RETRIES = 2     # re-homes after a G28 travel below min_home_dist
-SECOND_TOUCH_TOLERANCE = 1.5   # mm, only used if a second touch is configured
+MAX_CONFIRM_REHOMES = 5        # re-homes of one G28 until two touches in a row agree
+CONFIRM_CRUISE_TIME = 0.040    # s after the ramp in which a trigger may still be the start of the move
+CONFIRM_CRUISE_MARGIN = 2.0    # mm a confirmation approach travels beyond that
+CONFIRM_SPEED_WINDOW = 0.010   # s, window for the commanded speed around a confirmation touch
+CONFIRM_STEADY_RATIO = 0.95    # share of the trigger's speed the steps had CONFIRM_CRUISE_TIME earlier
+CONFIRM_LENGTHEN_TIME = 0.030  # s of travel added when a confirmation touch was still accelerating
+CONFIRM_LENGTHEN_STEPS = 5     # times an axis may add that until restart
+SECOND_TOUCH_TOLERANCE = 1.5   # mm, a second or confirmation touch against its known distance
 POST_TRIGGER_NOTICE_MM = 1.0   # mm commanded into the stop after the trigger sample
 CRUISE_SETTLE = 0.25       # s after the acceleration ramp before a cruise threshold applies
 CRUISE_PEAK_EXCLUSION = 0.020  # s before the trigger batch left out of the cruise peak
@@ -337,7 +346,7 @@ def describe(r):
                    " (range reached; true peak may be higher)" if r.get("amplitude_limited") else "")
     post = r.get("post_trigger_mm")
     request = r.get("stop_request_after_onset_ms")
-    return ("%s pass %d: %s, onset %s g, peak %s g%s, noise +%.1f/-%.1f g, travel %s mm%s%s%s%s%s"
+    return ("%s pass %d: %s, onset %s g, peak %s g%s, noise +%.1f/-%.1f g, travel %s mm%s%s%s%s%s%s"
             % (r["axis"].upper(), r["pass"], r["result"], r["onset_g"], r["impact_peak_g"],
                uncertainty,
                r["noise_pos_g"], r["noise_neg_g"], r.get("travel_mm"),
@@ -345,7 +354,8 @@ def describe(r):
                "" if r.get("cruise_peak_g") is None else ", cruise peak %s g" % r["cruise_peak_g"],
                "" if post is None else ", post-trigger %.3f mm" % post,
                "" if request is None else ", stop request %.1f ms after onset" % request,
-               ", origin kept" if r.get("kept_origin") else ""))
+               ", origin kept" if r.get("kept_origin") else "",
+               ", stop confirmed by a second touch" if r.get("stop_confirmed") else ""))
 
 
 def describe_reference(status):
@@ -659,6 +669,12 @@ class BeaconAccelHoming:
         shared_min_home = config.getfloat("min_home_dist", 0.0, minval=0.0)
         self.min_home_dist = {a: config.getfloat("%s_min_home_dist" % a, shared_min_home,
                                                  minval=0.0) for a in AXES}
+        # One trigger is not proof of the stop: a single sample over the limit
+        # also stops the move mid-travel. A home counts once a second touch from
+        # this far away triggers at the same place.
+        shared_confirm = config.getfloat("confirm_dist", 10.0, minval=0.0)
+        self.confirm_dist = {a: config.getfloat("%s_confirm_dist" % a, shared_confirm,
+                                                minval=0.0) for a in AXES}
         self.baseline_batches = config.getint("baseline_batches", 25, minval=10, maxval=200)
         self.baseline_time = config.getfloat("baseline_time", 0.1, minval=0.05, maxval=1.0)
         self.baseline_noise_floor = config.getfloat("baseline_noise_floor", 0.7,
@@ -679,6 +695,9 @@ class BeaconAccelHoming:
         scalar_options["min_home_dist"] = shared_min_home
         for axis, value in self.min_home_dist.items():
             scalar_options["%s_min_home_dist" % axis] = value
+        scalar_options["confirm_dist"] = shared_confirm
+        for axis, value in self.confirm_dist.items():
+            scalar_options["%s_confirm_dist" % axis] = value
         for option, value in scalar_options.items():
             if not math.isfinite(value):
                 raise config.error("accel_homing: %s must be finite" % option)
@@ -759,6 +778,8 @@ class BeaconAccelHoming:
         self.kinematics_home = None
         self.kinematics_home_owner = None
         self.ordinary_home = None
+        self.cruise_suspended = set()  # axes whose cruise threshold proved too low, until restart
+        self.confirm_extra = {}  # mm added to the confirmation back-off of an axis, until restart
         self.operation_generation = 0
         self.noise_session = self.noise_window = None
         self.owned_sensor_clients = collections.deque(maxlen=8)
@@ -875,7 +896,10 @@ class BeaconAccelHoming:
                       or self.noise_session is not None)
         context = {"homing": homing, "rails": {}, "homed": {}, "valid": not suppressed}
         self.ordinary_home = context
+        restore = None
         try:
+            if context["valid"]:
+                restore = self._verify_after_each_rail(homing, context)
             workflows = self.workflows
             if workflows.in_home and workflows.session:
                 result = workflows.centered_gentle_home(homing)
@@ -886,8 +910,45 @@ class BeaconAccelHoming:
                 self._retract_completed_home(context)
             return result
         finally:
+            if restore is not None:
+                restore()
             context["valid"] = False
             self.ordinary_home = None
+
+    def _verify_after_each_rail(self, homing, context):
+        """Verify each plugin axis as soon as its own home_rails call returns.
+
+        Stock kinematics home X, Y and Z in one call. Verifying only after that
+        call would let Y, and a probe-homed Z, start from an X that is not yet
+        confirmed. home_rails has applied its final coordinate fixes when it
+        returns, so moving here is as safe as after kinematics.home. Returns
+        the function that removes the hook, or None if it could not be set.
+        """
+        original = getattr(homing, "home_rails", None)
+        if not callable(original):
+            return None
+        own = "home_rails" in getattr(homing, "__dict__", {})
+
+        def home_rails(*args, **kwargs):
+            result = original(*args, **kwargs)
+            if context["valid"] and self.ordinary_home is context:
+                self._rehome_short_axes(context)
+            return result
+
+        try:
+            homing.home_rails = home_rails
+        except Exception:
+            return None  # verified after kinematics.home instead
+
+        def restore():
+            try:
+                if own:
+                    homing.home_rails = original
+                else:
+                    del homing.home_rails
+            except Exception:
+                pass
+        return restore
 
     def _retract_completed_home(self, context):
         if (not context["rails"]
@@ -946,13 +1007,14 @@ class BeaconAccelHoming:
                 self._restore_accel()
 
     def _rehome_short_axes(self, context):
-        """Back off and re-home axes whose G28 travel was below min_home_dist.
+        """Verify the plugin axes this G28 has homed so far.
 
-        A genuine short home (carriage already near the stop) is confirmed by
-        a second home from min_home_dist away; a false early trigger is
-        recovered by the longer re-home. Repeated short homes are an error.
+        With confirm_dist every home is confirmed by a second touch, see
+        _confirm_home. Without it only min_home_dist applies: an axis whose
+        G28 travel was shorter backs off that distance and homes again.
         """
-        if hasattr(self.printer, "is_shutdown") and self.printer.is_shutdown():
+        if context.get("verifying") or (hasattr(self.printer, "is_shutdown")
+                                        and self.printer.is_shutdown()):
             return
         generation = self.operation_generation
 
@@ -966,67 +1028,369 @@ class BeaconAccelHoming:
 
         # Every plugin-axis home counts, also one that was not accepted for the
         # final back-off: an unconfirmed short home must never be kept.
+        verified = context.setdefault("verified", {})
         for axis, (rail, record) in list(context.get("homed", {}).items()):
-            minimum = self.min_home_dist[axis]
-            if not minimum:
+            if verified.get(axis) is record:
                 continue
-            accepted = (context["rails"].get(axis) or (None, None))[1] is record
-            first_travel = context.setdefault("first_travel", {})
-            travels = [first_travel.get(axis, record.get("travel_mm_exact"))]
-            limit = minimum
-            while not accepted or travels[-1] is None or travels[-1] < limit:
-                if len(travels) > MAX_SHORT_HOME_RETRIES:
-                    raise self.printer.command_error(
-                        "accel_homing: %s homed after %s mm, less than min_home_dist %.1f mm, "
-                        "%d times. The stop was not confirmed, homing stopped"
-                        % (axis.upper(), "/".join("?" if t is None else "%.2f" % t
-                                                  for t in travels), minimum, len(travels)))
-                if not current():
-                    raise interrupted()
-                logging.info("accel_homing: %s homed short (travels %s mm, need %.1f mm), "
-                             "backing off %.1f mm for re-home %d of %d", axis.upper(),
-                             "/".join("?" if t is None else "%.2f" % t for t in travels),
-                             limit, minimum, len(travels), MAX_SHORT_HOME_RETRIES)
-                info = rail.get_homing_info()
-                low, high = rail.get_range()
-                away = -1.0 if info.positive_dir else 1.0
-                target = info.position_endstop + away * minimum
-                self._check_back_off_range(axis, target, low, high)
-                coord = [None, None, None]
-                coord[AXES[axis]] = target
-                try:
-                    self._limit_accel()
-                    if not current():
-                        raise interrupted()
-                    self.toolhead.manual_move(coord, _back_off_speed(info, self.workflows))
-                    self.toolhead.wait_moves()
-                finally:
-                    self._restore_accel()
-                if not current():
-                    raise interrupted()
-                homepos = [None] * 4
-                homepos[AXES[axis]] = info.position_endstop
-                forcepos = list(homepos)
-                forcepos[AXES[axis]] += (-1.5 * (info.position_endstop - low) if info.positive_dir
-                                         else 1.5 * (high - info.position_endstop))
-                context["rails"].pop(axis, None)
-                context["homed"].pop(axis, None)
-                first_travel.pop(axis, None)
-                context["homing"].home_rails([rail], forcepos, homepos)
-                if not current():
-                    raise interrupted()
-                entry = context["rails"].get(axis)
-                if entry is None:
-                    raise self.printer.command_error(
-                        "accel_homing: %s re-home was not accepted" % axis.upper())
-                rail, record = entry
-                accepted = True
-                travels.append(first_travel.get(axis, record.get("travel_mm_exact")))
-                limit = minimum - SECOND_TOUCH_TOLERANCE
-            if len(travels) > 1:
-                logging.info("accel_homing: %s re-home accepted, stop confirmed "
-                             "(travels %s mm)", axis.upper(),
-                             "/".join("?" if t is None else "%.2f" % t for t in travels))
+            minimum = self.min_home_dist[axis]
+            confirm = self._confirm_distance(axis, rail)
+            if confirm and rail.get_homing_info().retract_dist and (record.get("pass") or 1) >= 2:
+                # Klipper touched twice itself, and _handle_move_end held that
+                # second touch to its retract distance.
+                confirm = 0.0
+            if not minimum and not confirm:
+                continue
+            if not callable(getattr(context.get("homing"), "home_rails", None)):
+                # Nothing has moved yet. Without home_rails the axis cannot be homed again.
+                raise self.printer.command_error(
+                    "accel_homing: %s cannot be confirmed: this homing code offers no home_rails "
+                    "to home the axis again. confirm_dist: 0 and min_home_dist: 0 accept a "
+                    "single unconfirmed touch" % axis.upper())
+            # home_rails of a re-home must not start another verification.
+            context["verifying"] = True
+            try:
+                if confirm:
+                    self._confirm_home(context, axis, rail, record, confirm, current, interrupted)
+                else:
+                    self._rehome_short_axis(context, axis, rail, record, minimum, current, interrupted)
+            finally:
+                context["verifying"] = False
+                context.get("travel_budget", {}).pop(axis, None)
+            verified[axis] = context["homed"][axis][1]
+
+    def _homing_ramp(self, axis, rail):
+        """Speed and acceleration the planner gives this axis' homing move."""
+        info = rail.get_homing_info()
+        max_velocity, accel = self.toolhead.get_max_velocity()
+        if self.homing_accel:
+            accel = min(accel, self.homing_accel)
+        rail_accel = getattr(info, "accel", None)  # Kalico replaces the limit with a rail value
+        if type(rail_accel) in (int, float) and math.isfinite(rail_accel) and rail_accel > 0.0:
+            accel = rail_accel
+        speed = min(info.speed, max_velocity)
+        # Kalico's limited_cartesian and limited_corexy cap each axis on top.
+        kin = self.toolhead.get_kinematics()
+        limits = getattr(kin, "max_accels", None)
+        if not isinstance(limits, (list, tuple)) or len(limits) < 2:
+            limits = (getattr(kin, "max_x_accel", None), getattr(kin, "max_y_accel", None))
+        limits = tuple(limits[:2])
+        if all(type(value) in (int, float) and math.isfinite(value) and value > 0.0
+               for value in limits):
+            if getattr(kin, "scale_per_axis", False) is True:
+                # Scaled with the live limit; this is the lower of both kinematics.
+                accel = accel * limits[AXES[axis]] / math.hypot(*limits)
+            else:
+                accel = min(accel, limits[AXES[axis]])
+        velocities = getattr(kin, "max_velocities", None)
+        if (isinstance(velocities, (list, tuple)) and len(velocities) >= 2
+                and type(velocities[AXES[axis]]) in (int, float)
+                and math.isfinite(velocities[AXES[axis]]) and velocities[AXES[axis]] > 0.0):
+            speed = min(speed, velocities[AXES[axis]])
+        return speed, accel
+
+    def _start_of_move(self, axis, rail):
+        """Travel in mm within which a trigger may still be the start of the move.
+
+        The acceleration ramp and the vibration it leaves behind for a moment:
+        false triggers of the start of a move repeat at about the same travel.
+        """
+        speed, accel = self._homing_ramp(axis, rail)
+        if not all(math.isfinite(value) and value > 0.0 for value in (speed, accel)):
+            return 0.0
+        return speed * speed / (2.0 * accel) + CONFIRM_CRUISE_TIME * speed
+
+    def _confirm_distance(self, axis, rail):
+        """Back-off before a confirmation touch in mm; 0 when the axis has none.
+
+        The approach has to reach the homing speed and leave the start of the
+        move behind before the stop. Otherwise the confirmation would be a
+        softer impact, inside the part of a move that false-triggers most.
+        """
+        distance = self.confirm_dist[axis]
+        if not distance:
+            return 0.0
+        # What _steady_before_trigger asks of the touch, and a margin.
+        speed, _accel = self._homing_ramp(axis, rail)
+        window = CONFIRM_SPEED_WINDOW * speed if math.isfinite(speed) and speed > 0.0 else 0.0
+        needed = self._start_of_move(axis, rail) + window + CONFIRM_CRUISE_MARGIN
+        # A Kalico rail min_home_dist would add its own re-home to a shorter approach.
+        rail_minimum = getattr(rail.get_homing_info(), "min_home_dist", 0.0) or 0.0
+        if rail_minimum:
+            needed = max(needed, rail_minimum + SECOND_TOUCH_TOLERANCE)
+        # Plus what earlier homes showed this axis needs on top of the estimate.
+        return max(distance, self.min_home_dist[axis], needed) + self.confirm_extra.get(axis, 0.0)
+
+    def _lengthen_confirmation(self, axis, rail, distance):
+        """A touch found the stop again while the move still accelerated: come from further back.
+
+        The planner ramps longer than estimated (input shaping, a limit the
+        plugin cannot see). The axis keeps the longer back-off until restart.
+        """
+        speed, _accel = self._homing_ramp(axis, rail)
+        extra = CONFIRM_CRUISE_MARGIN
+        if math.isfinite(speed) and speed > 0.0:
+            extra = max(extra, CONFIRM_LENGTHEN_TIME * speed)
+        grown = self.confirm_extra.get(axis, 0.0)
+        if grown + extra > CONFIRM_LENGTHEN_STEPS * extra + 1e-9:
+            # Something else keeps the touches from steady speed; more room does not help.
+            return distance
+        self.confirm_extra[axis] = grown + extra
+        logging.info("accel_homing: %s confirmation touch was still accelerating at the stop; "
+                     "its back-off is %.2f mm until restart (was %.2f mm)",
+                     axis.upper(), distance + extra, distance)
+        return distance + extra
+
+    def _steady_before_trigger(self, attempt, record):
+        """Whether the steps ran at the trigger's speed for a moment before it.
+
+        A trigger while the move still accelerates, or right after, may be the
+        start of the move and proves no stop. Measured from the step history,
+        so it holds whatever limits the planner applied. None if it cannot say.
+        """
+        onset, steppers = record.get("onset_time_s"), getattr(attempt, "steppers", None)
+        if record.get("result") != "impact" or type(onset) not in (int, float) or not steppers:
+            return None
+        try:
+            at_trigger = self._commanded_speed(attempt, onset, CONFIRM_SPEED_WINDOW)
+            before = self._commanded_speed(attempt, onset - CONFIRM_CRUISE_TIME, CONFIRM_SPEED_WINDOW)
+            step = max(stepper.get_step_dist() for stepper in steppers) / CONFIRM_SPEED_WINDOW
+        except Exception:
+            return None
+        if (not all(type(value) in (int, float) and math.isfinite(value)
+                    for value in (at_trigger, before, step)) or at_trigger <= 2.0 * step):
+            return None
+        return before + step >= CONFIRM_STEADY_RATIO * at_trigger
+
+    @staticmethod
+    def _past_start_of_move(record, travel, zone):
+        steady = record.get("steady_before_trigger")
+        return travel > zone if steady is None else steady is True
+
+    @staticmethod
+    def _lost_step_allowance(record):
+        """Steps lost while a touch pushed into the stop lengthen the next approach.
+
+        They cannot exceed that push, which the record has as post_trigger_mm.
+        """
+        push = record.get("post_trigger_mm")
+        if type(push) not in (int, float) or not math.isfinite(push) or push <= 0.0:
+            return 0.0
+        return min(push, SECOND_TOUCH_TOLERANCE)
+
+    def _rehome_axis(self, context, axis, rail, distance, current, interrupted, settle=False):
+        """Back off this far from where the axis has its stop and home it again."""
+        info = rail.get_homing_info()
+        low, high = rail.get_range()
+        away = -1.0 if info.positive_dir else 1.0
+        target = info.position_endstop + away * distance
+        self._check_back_off_range(axis, target, low, high)
+        coord = [None, None, None]
+        coord[AXES[axis]] = target
+        try:
+            self._limit_accel()
+            if not current():
+                raise interrupted()
+            self.toolhead.manual_move(coord, _back_off_speed(info, self.workflows))
+            if settle:
+                # A mapped model takes its reference without a quiet-range limit.
+                self.toolhead.dwell(self.baseline_time)
+            self.toolhead.wait_moves()
+        finally:
+            self._restore_accel()
+        if not current():
+            raise interrupted()
+        homepos = [None] * 4
+        homepos[AXES[axis]] = info.position_endstop
+        forcepos = list(homepos)
+        forcepos[AXES[axis]] += (-1.5 * (info.position_endstop - low) if info.positive_dir
+                                 else 1.5 * (high - info.position_endstop))
+        context["rails"].pop(axis, None)
+        context["homed"].pop(axis, None)
+        context.setdefault("first_travel", {}).pop(axis, None)
+        context["homing"].home_rails([rail], forcepos, homepos)
+        if not current():
+            raise interrupted()
+        entry = context["rails"].get(axis)
+        if entry is None:
+            raise self.printer.command_error(
+                "accel_homing: %s re-home was not accepted" % axis.upper())
+        return entry
+
+    def _rehome_short_axis(self, context, axis, rail, record, minimum, current, interrupted):
+        """min_home_dist without confirm_dist: re-home an axis whose G28 travel was short.
+
+        A genuine short home (carriage already near the stop) is confirmed by
+        a second home from min_home_dist away; a false early trigger is
+        recovered by the longer re-home. Repeated short homes are an error.
+        """
+        accepted = (context["rails"].get(axis) or (None, None))[1] is record
+        first_travel = context.setdefault("first_travel", {})
+        travels = [first_travel.get(axis, record.get("travel_mm_exact"))]
+        limit = minimum
+        while not accepted or travels[-1] is None or travels[-1] < limit:
+            if len(travels) > MAX_SHORT_HOME_RETRIES:
+                raise self.printer.command_error(
+                    "accel_homing: %s homed after %s mm, less than min_home_dist %.1f mm, "
+                    "%d times. The stop was not confirmed, homing stopped"
+                    % (axis.upper(), "/".join("?" if t is None else "%.2f" % t
+                                              for t in travels), minimum, len(travels)))
+            if not current():
+                raise interrupted()
+            logging.info("accel_homing: %s homed short (travels %s mm, need %.1f mm), "
+                         "backing off %.1f mm for re-home %d of %d", axis.upper(),
+                         "/".join("?" if t is None else "%.2f" % t for t in travels),
+                         limit, minimum, len(travels), MAX_SHORT_HOME_RETRIES)
+            rail, record = self._rehome_axis(context, axis, rail, minimum, current, interrupted)
+            accepted = True
+            travels.append(first_travel.get(axis, record.get("travel_mm_exact")))
+            limit = minimum - SECOND_TOUCH_TOLERANCE
+        if len(travels) > 1:
+            logging.info("accel_homing: %s re-home accepted, stop confirmed "
+                         "(travels %s mm)", axis.upper(),
+                         "/".join("?" if t is None else "%.2f" % t for t in travels))
+
+    def _confirm_home(self, context, axis, rail, record, distance, current, interrupted):
+        """Accept a home only once a second touch triggers where an earlier one did.
+
+        The detector stops the move on one sample over its limit, so a trigger
+        can come from vibration during travel or from the start of the move.
+        The carriage backs off a known distance from the trigger, the
+        candidate, and touches again:
+
+        - The real stop triggers again after that distance: confirmed.
+        - A touch that runs past the candidate shows it was false. The new
+          trigger is the candidate.
+        - A touch that stops short was a false trigger in free space, or the
+          candidate was taken late (carriage resting on the stop, belts wound
+          up). It is repeated from the same start. Two touches from one start
+          that stop at the same place, both past the start of the move,
+          confirm that place.
+        - A touch at the candidate while the move still accelerated shows the
+          back-off is too short for this machine: it grows, see
+          _lengthen_confirmation.
+
+        A first touch that travelled less than the confirmation distance may
+        be a home that began on the stop, its trigger late by up to that
+        travel. The back-off then goes that much further, to the confirmation
+        distance behind where the home began, so that the touch which follows
+        is past the start of its move wherever the stop is.
+
+        A trigger at the start of a move confirms nothing: those repeat at
+        the same travel. The origin is the last touch.
+        """
+        first_travel = context.setdefault("first_travel", {})
+        travels = [first_travel.get(axis, record.get("travel_mm_exact"))]
+        zone = self._start_of_move(axis, rail)
+        low, high = rail.get_range()
+        # Commanded travel the stop can still be away; a missed contact must
+        # not push for the time a whole rail takes.
+        budget = (high - low) * self.travel_margin
+        # candidate: the trigger being confirmed. expected: how far behind it
+        # the approaches start. back: how far behind the last trigger the next
+        # one starts. tried: the touches from that start which stopped short,
+        # as (travel, record, past the start of the move).
+        candidate, expected, tried = record, distance, []
+        if travels[0] is not None and 0.0 <= travels[0] < distance:
+            expected = distance + travels[0]
+        back = expected
+        # false_trigger: some touch was not at the stop. late: the stop was
+        # found closer than the candidate, by short touches at one place.
+        false_trigger, late = False, False
+
+        def listed():
+            return "/".join("?" if t is None else "%.2f" % t for t in travels)
+
+        def within(travel, target, source):
+            return (-SECOND_TOUCH_TOLERANCE <= travel - target
+                    <= SECOND_TOUCH_TOLERANCE + self._lost_step_allowance(source))
+
+        while True:
+            if len(travels) > MAX_CONFIRM_REHOMES:
+                raise self.printer.command_error(
+                    "accel_homing: %s stop not confirmed: %d touches travelled %s mm and none "
+                    "repeated an earlier trigger from the %.1f mm confirmation distance within "
+                    "%.1f mm at steady speed. Either the trigger keeps firing away from the stop "
+                    "(threshold too close to the vibration before contact), or steps are lost "
+                    "against the stop (lower homing_speed), or the touches still accelerated at "
+                    "the stop (raise confirm_dist). Homing stopped"
+                    % (axis.upper(), len(travels), listed(), distance, SECOND_TOUCH_TOLERANCE))
+            if not current():
+                raise interrupted()
+            logging.info("accel_homing: %s backing off %.2f mm for confirmation touch %d of at "
+                         "most %d (travels %s mm)", axis.upper(), back, len(travels),
+                         MAX_CONFIRM_REHOMES, listed())
+            budget = None if budget is None or travels[-1] is None else budget - travels[-1] + back
+            context.setdefault("travel_budget", {})[axis] = (
+                None if budget is None else max(budget, 2.0 * distance + 3.0))
+            rail, record = self._rehome_axis(context, axis, rail, back, current, interrupted,
+                                             settle=True)
+            travel = first_travel.get(axis, record.get("travel_mm_exact"))
+            travels.append(travel)
+            past = travel is not None and self._past_start_of_move(record, travel, zone)
+            again = travel is not None and within(travel, expected, candidate)  # the candidate
+            repeat = travel is not None and any(  # an earlier touch from this start, also past it
+                item[2] and within(travel, item[0], item[1]) for item in tried)
+            if past and (again or repeat):
+                # Short touches that agree were on the stop; any other was not.
+                false_trigger = false_trigger or len(tried) > (0 if again else 1)
+                late = not again
+                break
+            if again and record.get("steady_before_trigger") is False:
+                # The candidate again, but nothing is proven while the move accelerates.
+                distance = self._lengthen_confirmation(axis, rail, distance)
+                false_trigger = false_trigger or bool(tried)
+                candidate, expected, back, tried = record, distance, distance, []
+            elif travel is not None and travel < expected:
+                # Return to where this approach started and touch again.
+                back = travel
+                tried.append((travel, record, past))
+            else:
+                if (travel is not None and travel - expected
+                        > 2.0 * SECOND_TOUCH_TOLERANCE + self._lost_step_allowance(candidate)):
+                    # Ran clearly past the candidate, so that trigger was not the stop.
+                    self._note_false_cruise_trigger(axis, candidate)
+                false_trigger = True
+                candidate, expected, back, tried = record, distance, distance, []
+        record["stop_confirmed"] = True
+        record["confirm_dist_mm"] = distance
+        record["confirm_travels_mm"] = tuple(None if t is None else round(t, 3) for t in travels)
+        if false_trigger:
+            self._notice("accel_homing: %s triggered away from the stop and was re-homed. Touches "
+                         "travelled %s mm; the last one repeated an earlier trigger from a known "
+                         "distance, so the stop is confirmed there. A trigger away from the stop "
+                         "means the threshold is too close to the vibration before contact: see "
+                         "'A home triggers before the stop' in the troubleshooting guide"
+                         % (axis.upper(), listed()))
+        elif late:
+            logging.info("accel_homing: %s began on its stop: the first trigger came late, and two "
+                         "touches from one start then stopped at the same place (travels %s mm). "
+                         "Stop confirmed", axis.upper(), listed())
+        else:
+            logging.info("accel_homing: %s stop confirmed by a second touch (travels %s mm)",
+                         axis.upper(), listed())
+
+    def _note_false_cruise_trigger(self, axis, record):
+        """Switch off, until restart, a cruise threshold that fired away from the stop."""
+        onset, threshold = record.get("onset_g"), record.get("threshold_g")
+        if (axis in self.cruise_suspended or record.get("cruise_threshold_active") is not True
+                or type(onset) not in (int, float) or type(threshold) not in (int, float)
+                or not onset < threshold):
+            return  # the normal threshold would have fired on that sample too
+        self.cruise_suspended.add(axis)
+        self._notice("accel_homing: %s cruise threshold %s g fired mid-travel on a %s g reading that "
+                     "the %s g threshold would have ignored. Ordinary homes of %s run without a "
+                     "cruise threshold until Klipper restarts; calibrate %s again, or set "
+                     "%s_cruise_threshold: 0"
+                     % (axis.upper(), record.get("cruise_threshold_g"), onset, threshold,
+                        axis.upper(), axis.upper(), axis))
+
+    def _notice(self, message):
+        """Console line that must never fail a home."""
+        logging.info(message)
+        try:
+            self.printer.lookup_object("gcode").respond_info(message)
+        except Exception:
+            logging.exception("accel_homing: could not report a homing notice")
 
     def _check_back_off_range(self, axis, target, low, high):
         # Kalico's retract fails a target outside the rail limits; never clamp.
@@ -1879,6 +2243,7 @@ class BeaconAccelHoming:
         record["believed_minus_trigger_travel_mm"] = (
             None if believed is None or travel is None or not math.isfinite(travel)
             else round(believed - abs(travel), 3))
+        record["steady_before_trigger"] = self._steady_before_trigger(attempt, record)
         self.last_pass = attempt
         if attempt.pass_no == 1:
             self.first_pass = attempt
@@ -1947,6 +2312,13 @@ class BeaconAccelHoming:
         if self.passes == 1:
             low, high = rail.get_range()
             travel, speed = (high - low) * self.travel_margin, info.speed
+            context = self.ordinary_home
+            if context is not None and context.get("verifying"):
+                # A confirmation touch: the stop cannot be further away than
+                # what the touches before it have left of the rail.
+                budget = context.get("travel_budget", {}).get(axis)
+                if budget is not None:
+                    travel = min(travel, budget)
         else:
             retract = max(info.retract_dist, getattr(info, "min_home_dist", 0.0) or 0.0)
             travel, speed = 2.0 * retract + 3.0, info.second_homing_speed
@@ -2085,7 +2457,15 @@ class BeaconAccelHoming:
             # Only samples after the ramp has settled use the lower limit.
             attempt.cruise_clock = beacon_mcu.print_time_to_clock(
                 print_time + speed / accel + CRUISE_SETTLE) & 0xFFFFFFFF
-            cruise = self.workflows.cruise_threshold(axis)
+            # A re-home verifies a trigger, so it keeps the normal threshold.
+            # So does an axis whose cruise threshold already fired mid-travel.
+            context = self.ordinary_home
+            verifying = context is not None and context.get("verifying")
+            # Calibration tests its own candidate, whatever ordinary homes showed.
+            session = self.workflows.session
+            calibrating = isinstance(session, dict) and session.get("mode") == "calibration"
+            cruise = (0.0 if verifying or (axis in self.cruise_suspended and not calibrating)
+                      else self.workflows.cruise_threshold(axis))
             if cruise and cruise < threshold:
                 attempt.cruise_limit_raw = cruise / count_g
         return attempt
@@ -4546,6 +4926,8 @@ class BeaconAccelHoming:
             "homing_accel": self.homing_accel,
             "back_off_dist": dict(self.back_off_dist),
             "min_home_dist": dict(self.min_home_dist),
+            "confirm_dist": dict(self.confirm_dist),
+            "cruise_suspended": sorted(self.cruise_suspended),
             "homing": self.homing_active,
             "baseline": (None if self.baseline_status is None else
                          {key: dict(value) if isinstance(value, dict) else value
@@ -4560,6 +4942,28 @@ class BeaconAccelHoming:
             "workflows": self.workflows.get_status(eventtime),
         }
 
+    def _describe_confirmation(self, axis):
+        """Text for one axis of the ACCEL_HOMING_STATUS confirmation line."""
+        if not self.confirm_dist[axis]:
+            return "off"
+        rail = self.rails_by_axis.get(axis)
+        if rail is None or self.toolhead is None:
+            return "%.12g mm" % self.confirm_dist[axis]
+        try:
+            text = "%.12g mm" % round(self._confirm_distance(axis, rail), 3)
+            if rail.get_homing_info().retract_dist:
+                text += " unless Klipper's own second touch ran (homing_retract_dist)"
+        except Exception:
+            text = "%.12g mm" % self.confirm_dist[axis]
+        return text
+
+    def _describe_cruise_threshold(self, axis):
+        """Text for one axis of the ACCEL_HOMING_STATUS cruise threshold line."""
+        text = self.workflows.describe_cruise_threshold(axis)
+        if axis in self.cruise_suspended and not text.startswith("off"):
+            return "off until restart, it fired mid-travel (%s)" % text
+        return text
+
     def cmd_STATUS(self, gcmd):
         kind = "beacon_raw" if self.backend is None else self.backend.kind
         gcmd.respond_info("accel_homing: sensor %s, backend %s, X %.12g g, Y %.12g g"
@@ -4570,10 +4974,12 @@ class BeaconAccelHoming:
         gcmd.respond_info("accel_homing: back-off X %.12g mm, Y %.12g mm"
                           " (final and cross-axis release; 0 disables)"
                           % (self.back_off_dist["x"], self.back_off_dist["y"]))
-        cruise = {axis: self.workflows.ordinary_cruise_threshold(axis) for axis in AXES}
+        gcmd.respond_info("accel_homing: confirmation touch " + ", ".join(
+            "%s %s" % (axis.upper(), self._describe_confirmation(axis)) for axis in sorted(AXES))
+            + " (a home counts once a touch from this far away stops at the same place again,"
+              " within %.12g mm; 0 disables)" % SECOND_TOUCH_TOLERANCE)
         gcmd.respond_info("accel_homing: cruise threshold " + ", ".join(
-            "%s %s" % (axis.upper(), "%.12g g (%s)" % cruise[axis] if cruise[axis][0] else
-                       "off (config)" if cruise[axis][1] == "config" else "off") for axis in sorted(AXES)))
+            "%s %s" % (axis.upper(), self._describe_cruise_threshold(axis)) for axis in sorted(AXES)))
         gcmd.respond_info("accel_homing: baseline policy: legacy ordinary homing requires quiet XYZ;"
                           " mapped-axis calibration and saved models require a post-settle"
                           " %.2f ms / %d sample reference without a quiet-range limit;"

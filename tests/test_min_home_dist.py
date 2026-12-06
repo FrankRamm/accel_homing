@@ -84,7 +84,8 @@ class MinHomeDistTests(unittest.TestCase):
                     state.on_rehome()
 
         kin.home = home
-        options = {"min_home_dist": str(minimum)}
+        # min_home_dist on its own; test_confirm_home covers the confirmation touch.
+        options = {"min_home_dist": str(minimum), "confirm_dist": "0"}
         options.update(extra or {})
         obj = make_homing(kin=kin, toolhead_cls=PositionedToolhead, options=options)
         objects["owner"] = obj

@@ -55,7 +55,7 @@ not move anything.
 
 | Command | Options and behavior | What it's for |
 | --- | --- | --- |
-| `ACCEL_HOMING_STATUS` | Read-only workflow/model/settings, result and plot paths. | Shows the plugin's current state. Read-only: it does not move anything. |
+| `ACCEL_HOMING_STATUS` | Read-only workflow/model/settings, result and plot paths. Includes the confirmation distance in use per axis and the cruise threshold with its source, or why it is off. | Shows the plugin's current state. Read-only: it does not move anything. |
 | `BEACON_ACCEL_HOMING_STATUS` | Read-only detector and preparation diagnostics; retained legacy name. One line per recent homing move, with post-contact travel and stop-request delay when known ([lost steps](troubleshooting.md#the-axis-loses-position-or-skips-steps-after-homing)). | Same idea for the sensor, kept under its old name. Read-only: it does not move anything. |
 | `ACCEL_HOMING_CALIBRATE AXIS=X CENTERED=1` | One axis, required `AXIS=X` or `Y`; optional `START_THRESHOLD`, `STEP`, `SAVE_CONFIG=0|1`; default saves/restarts on success. With `gentle_homing: True`, selects and freezes a profile before the first contact. | Finds the [threshold](glossary.md#threshold) for one axis (the main [calibration](glossary.md#calibration) command). |
 | `ACCEL_HOMING_CALIBRATE AXIS=X CENTERED=1 NOTCH=AUTO SAVE_CONFIG=0` | Select and qualify an exact filter/threshold pair. Explicit AUTO defaults to report only; `SAVE_CONFIG=1` repeats the run and saves on success. | Calibrates and lets the plugin pick a noise filter too, without saving anything. |

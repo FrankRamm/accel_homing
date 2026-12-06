@@ -732,7 +732,7 @@ def make_plan(source, selected, args):
         if distance > 0:
             migrated[axis + "_min_home_dist"] = "%.12g" % distance
     if migrated:
-        messages.append("Moved stepper min_home_dist into [accel_homing] as %s (accel_homing re-homes short homes)."
+        messages.append("Moved stepper min_home_dist into [accel_homing] as %s (accel_homing confirms every home; its back-off is at least this)."
                         % ", ".join("%s=%s" % item for item in migrated.items()))
     plugin_options = dict(overrides, **migrated)
     appended = []
