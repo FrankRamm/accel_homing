@@ -71,7 +71,9 @@ class MappedDetectorTests(unittest.TestCase):
                 noise = tuple(.25 if n == expected_index else 20. for n in range(3))
                 deliver(obj, attempt, [noise] * 8)
                 self.assertFalse(attempt.done, attempt.reason)
-                self.assertAlmostEqual(attempt.noise_checked * attempt.count_g, .25)
+                # Only the selected component is read, and one batch late.
+                self.assertAlmostEqual(attempt.pending_noise[2] * attempt.count_g, .25)
+                self.assertEqual(attempt.noise_checked, 0.)
                 hit = list(noise)
                 hit[expected_index] = -1.25
                 rows = [noise] * 3 + [tuple(hit)] + [noise] * 4
@@ -84,6 +86,26 @@ class MappedDetectorTests(unittest.TestCase):
                 self.assertEqual(attempt.record["impact_metric"], "mapped_axis")
                 with mock.patch.object(obj, "_motion_state", side_effect=AssertionError("old motion proof")):
                     self.assertEqual(obj.trigger_time(attempt), obj.onset_time(attempt))
+
+    def test_batch_before_the_trigger_is_not_noise(self):
+        # Calibration sizes the saved threshold from noise_g, so the rise of the
+        # contact in the batch before the trigger batch must stay out of it.
+        quiet, rise = (.25, 0., 0.), (.9, 0., 0.)
+        obj, attempt, _profile = prepared("x", 0, 1, False)
+        deliver(obj, attempt, [quiet] * 8)
+        deliver(obj, attempt, [rise] * 8, offset=.008)
+        self.assertAlmostEqual(attempt.noise_checked * attempt.count_g, .25)
+        deliver(obj, attempt, [rise] * 3 + [(-1.25, 0., 0.)] + [quiet] * 4, offset=.016)
+        self.assertEqual(attempt.reason, "impact")
+        obj.disarm()
+        self.assertAlmostEqual(attempt.record["noise_g"], .25)
+        self.assertAlmostEqual(attempt.record["noise_pos_g"], .25)
+        # A move that ends without an impact had no contact: every batch counts.
+        obj, attempt, _profile = prepared("x", 0, 1, False)
+        deliver(obj, attempt, [quiet] * 8)
+        deliver(obj, attempt, [rise] * 8, offset=.008)
+        obj.disarm()
+        self.assertAlmostEqual(attempt.record["noise_g"], .9)
 
     def test_legacy_batch_api_does_not_reapply_driver_scaled_map(self):
         obj, attempt, _profile = prepared("y", 2, -1, backend=True, legacy=True)

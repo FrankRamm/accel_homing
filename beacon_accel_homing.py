@@ -3201,8 +3201,13 @@ class BeaconAccelHoming:
                 self._track_impact(attempt, params, raw, count, vector_start=position + 1)
                 return
             peak = max(peak, math.sqrt(level2))
-        attempt.noise_checked = max(attempt.noise_checked, peak)
-        attempt.noise_pos = max(attempt.noise_pos, peak)
+        # Noise peaks count one batch late, as on the scalar path, so the rise
+        # right before an impact is not noise. Calibration sizes the saved
+        # threshold from this reading.
+        pending = attempt.pending_noise[2]
+        attempt.noise_checked = max(attempt.noise_checked, pending)
+        attempt.noise_pos = max(attempt.noise_pos, pending)
+        attempt.pending_noise = (peak, 0.0, peak)
         attempt.last_end_clock = params["start_clock"] + params["delta_clock"]
         if attempt.cruise_measuring:
             attempt.cruise_queue.append((attempt.last_end_clock, peak))

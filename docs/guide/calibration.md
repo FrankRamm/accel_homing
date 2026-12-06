@@ -461,8 +461,9 @@ Before staging the threshold, ordinary calibration (not gentle mode or
 and the ten checks:
 
 - `noise_g`: the largest reading compared with the threshold over the whole
-  move, from arming until the sensor batch that triggers, which is left out.
-  It includes the start-up jolt.
+  move, from arming until contact. The sensor batch that triggers and the
+  batch before it are left out, so the rise of the contact itself is not
+  counted. It includes the start-up jolt.
 - `cruise_peak_g`: the largest reading of steady travel only, as for the
   [cruise threshold](#cruise-threshold).
 
