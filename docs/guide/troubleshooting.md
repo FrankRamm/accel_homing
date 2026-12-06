@@ -153,13 +153,22 @@ harmless vibration, restart with a higher `START_THRESHOLD`.
 **What you see:** calibration succeeds but prints `calibration margin warning`,
 or ordinary homes of a freshly calibrated axis trigger early.
 
-A reading before contact reached 80% of the saved threshold, so ordinary homes
-can trigger on motion instead of the stop. The message says whether the
-start-up jolt or steady-travel vibration is larger. For the start-up jolt,
-lower `homing_accel`. For steady travel, try a different `homing_speed` or the
+Calibration raises the saved threshold to 1.5 times the largest reading before
+contact, but never above 80% of the weakest impact. For example, X tested at
+4.25 g that read 3.94 g before contact with impacts of 16 g saves 5.91 g
+instead of 4.75 g. The warning means that cap (or the sensor-range ceiling)
+stopped the raise: a reading before contact still reaches 80% of the saved
+threshold, so ordinary homes can trigger on motion instead of the stop. Its
+last sentence gives the limit. The message also says whether the start-up jolt
+or steady-travel vibration is larger. For the start-up jolt, lower
+`homing_accel`. For steady travel, try a different `homing_speed` or the
 [notch filter](../advanced/notch.md); the message names the motor full-step
 frequency, the usual tone. Calibrate again after the change. See
 [pre-contact margin](calibration.md#pre-contact-margin).
+
+An axis calibrated before this rule keeps its saved threshold, which can sit
+only 0.5 g above the tested value. If it triggers early without a warning in
+its calibration, calibrate it again.
 
 **What you see:** `cruise threshold dropped: start-up trigger at ... mm on the
 normal ... g threshold`.

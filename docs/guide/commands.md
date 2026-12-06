@@ -110,8 +110,10 @@ ACCEL_HOMING_CALIBRATE AXIS=Y CENTERED=1
 
 With gentle mode disabled and `NOTCH` omitted, the saved threshold is the
 candidate that passed ten checks **plus 0.5 g**, applied once after qualification.
-The margin is reduced if needed so the saved value stays at or below 80% of the
-weakest impact those homes measured, never below the tested candidate.
+It is raised further to 1.5 times the largest reading those homes measured
+before contact. The margin is reduced if needed so the saved value stays at or
+below 80% of the weakest impact those homes measured, never below the tested
+candidate; see [saving](calibration.md#saving-and-ordinary-homing).
 Those checks do not test a higher saved value. Gentle calibration and explicit
 AUTO instead save the **exact tested threshold and filter**, with no later margin.
 The other axis is unchanged.
@@ -265,7 +267,7 @@ accuracy PNG and starts one
 normal calibration of the failing axis. Its first candidate is the actual
 threshold used by the failed attempt **plus 0.25 g**; later steps use configured
 `calibration_step`. Successful recovery calibration saves its qualified
-candidate plus the normal 0.5 g final margin and restarts Klipper.
+candidate plus the normal final margin and restarts Klipper.
 The console then tells you to prepare XY again and rerun the exact accuracy
 command; it does not rerun accuracy automatically.
 

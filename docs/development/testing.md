@@ -122,9 +122,11 @@ skip a plot kind.
   midpoint-to-stop band, excludes discovery and needs ten validation homes with
   max-minus-min travel at most 2.00 mm. A running spread above that rejects the
   candidate immediately. Only after qualification, the staged/saved threshold
-  receives a single 0.5 g margin. Trial thresholds stay unchanged; the final
-  value must fit sensor headroom without clamping, and metadata reports that
-  the higher value was not tested by those homes.
+  receives its margin once: 0.5 g, or up to 1.5 times the largest pre-contact
+  reading when the weakest impact and sensor headroom allow. Trial thresholds
+  stay unchanged; the candidate plus 0.5 g must fit sensor headroom without
+  clamping, and metadata reports that the higher value was not tested by those
+  homes.
 - Ordinary and Beta calibration have no total homing-attempt limit. Discovery
   and all ten validation checks can complete after more than 40 homes; the
   deprecated `calibration_max_attempts` option is consumed without numeric

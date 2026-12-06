@@ -96,15 +96,17 @@ When that evidence is valid, the same command:
    is fixed; later candidate changes use configured `calibration_step`.
 5. Performs normal fresh stationary-noise checks, discovery and ten qualified
    validation homes. It then adds the normal **final margin** to the qualified
-   candidate: 0.5 g, reduced if needed so the saved value stays at or below 80%
-   of the weakest measured impact, but never below the tested candidate (see
+   candidate: 0.5 g, raised to 1.5 times the largest reading before contact
+   when that is higher, and reduced if needed so the saved value stays at or
+   below 80% of the weakest measured impact, but never below the tested candidate (see
    [saving](../guide/calibration.md#saving-and-ordinary-homing)). It saves only
    after that calibration succeeds. Because the candidate is at least the
    failed threshold plus 0.25 g, the saved threshold always increases.
 
 For example, a failed attempt using 1.75 g starts recovery calibration at
-2.00 g. If that candidate passes and every measured impact peaked at 3.125 g or
-more, the saved threshold is 2.50 g; those ten homes tested 2.00 g, not 2.50 g. A temporary SET threshold counts as the effective
+2.00 g. If that candidate passes, every measured impact peaked at 3.125 g or
+more and no reading before contact exceeded 1.66 g, the saved threshold is
+2.50 g; those ten homes tested 2.00 g, not 2.50 g. A temporary SET threshold counts as the effective
 threshold; recovery does not assume the configured default or the model's older value.
 The 0.5 g calibration minimum, known sensor-range headroom and finite-number
 requirements still apply to both candidate and saved threshold. Either value

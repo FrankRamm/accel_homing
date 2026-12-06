@@ -171,20 +171,25 @@ an initial candidate, then requires an impact beyond 20 mm inside the
 midpoint-to-endstop travel band. It excludes discovery and requires ten fresh
 validation homes at the candidate threshold with travel range at most 2 mm.
 After qualification, the saved threshold is
-`min(candidate + 0.5, max(candidate, 0.8 * p))`, where `p` is the weakest
-impact peak of the discovery and ten validation homes (the full 0.5 g if a
-peak is missing), subject to sensor headroom. Metadata distinguishes the
-tested candidate from the saved value, which those homes did not test unless
-the margin was reduced to zero, and records the applied margin, the weakest
-peak, the effective homing speed and acceleration, and the validation homes'
-travel beyond the midpoint-to-endstop distance.
+`min(max(candidate + 0.5, 1.5 * w), max(candidate, 0.8 * p))`, where `p` is
+the weakest impact peak and `w` the largest pre-contact reading (`noise_g` or
+`cruise_peak_g`) of the discovery and ten validation homes. A missing `w`
+drops its term; a missing `p` leaves the plain `candidate + 0.5`. The part
+above `candidate + 0.5` also stops at the sensor headroom ceiling;
+`candidate + 0.5` itself must fit it or calibration aborts. Metadata
+distinguishes the tested candidate from the saved value, which those homes
+did not test unless the margin was reduced to zero, and records the applied
+margin, whether it was reduced or raised, the weakest peak, the worst
+pre-contact reading, the effective homing speed and acceleration, and the
+validation homes' travel beyond the midpoint-to-endstop distance.
 
 Every first-pass home records `cruise_peak_g`, the largest detector reading
 from cruise start (ramp plus 0.25 s) to 20 ms before the trigger batch, kept
 per batch on the trigger path. Ordinary calibration (not gentle, AUTO or Beta)
 takes the largest value `p` of the discovery and ten validation homes and
 offers the smallest grid value at least `max(1.5 * p, p + 0.1)` (never below
-1 g) as a cruise threshold if it is below 75% of the saved threshold. Five
+1 g) as a cruise threshold if it is below 75% of the saved threshold and
+below the tested threshold, at which the check homes arm it. Five
 further midpoint homes at the tested threshold must each be plausible, use the
 cruise threshold, record a `cruise_peak_g` that the candidate clears by the
 same rule and keep the eleven-to-fifteen-home spread at most 2 mm; they

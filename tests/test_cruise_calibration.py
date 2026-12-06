@@ -151,8 +151,11 @@ class CruiseCalibrationTests(unittest.TestCase):
         self.assertEqual((evidence["result"], evidence["worst_cruise_peak_g"], evidence["candidate_g"],
                           evidence["verification_homes"]), ("not_offered", 7.96, 12.0, 0))
         self.assertIsNone(rig.workflow.last_result["cruise_threshold_g"])
+        # The same reading raises the saved threshold to 1.5 x 7.96 g; the 75% test uses that value.
+        self.assertEqual((rig.workflow.last_result["saved_threshold_g"], evidence["threshold_g"]), (11.94, 11.94))
         self.assertTrue(any("cruise threshold not offered: steady travel peaked at 7.96 g, so the candidate "
-                            "12 g is not below 75% of the 8 g threshold (6 g)" in line for line in rig.output))
+                            "12 g is not below 75% of the 11.94 g threshold (8.955 g)" in line
+                            for line in rig.output))
         self.assertIn("x", rig.toolhead.kin.get_status(0)["homed_axes"])
 
     def test_candidate_must_stay_below_three_quarters_of_the_saved_threshold(self):
@@ -177,7 +180,9 @@ class CruiseCalibrationTests(unittest.TestCase):
                 with mock.patch.object(rig.workflow, "_calibration_saved_threshold", return_value=8.0):
                     self.calibrate(rig)
                 evidence = metadata(rig)["cruise_threshold_calibration"]
-                self.assertEqual((evidence["candidate_g"], evidence["result"]), (expected, "verified"))
+                # The grid continues above the start, but the check homes cannot use such a candidate.
+                self.assertEqual((evidence["candidate_g"], evidence["result"]),
+                                 (expected, "verified" if expected < start else "not_offered"))
 
     def test_missing_measurement_saves_exactly_the_normal_model(self):
         for missing in (None, float("nan"), "2.0"):
@@ -378,7 +383,8 @@ class CruiseCalibrationTests(unittest.TestCase):
                     AccelHomingModel(Config(rig, saved, name=SECTION))
 
     def test_accuracy_recovery_rederives_or_drops_the_cruise_threshold(self):
-        for peak, homes, expected in ((1.0, 17, 1.5), (2.5, 12, None)):
+        # 2.5 g of steady travel also raises the saved threshold to 1.5 x 2.5 g.
+        for peak, homes, expected, saved_g in ((1.0, 17, 1.5, 3.0), (2.5, 12, None, 3.75)):
             with self.subTest(peak=peak), tempfile.TemporaryDirectory() as directory:
                 rig = RecoveryRig({"charts_directory": directory})
                 rig.owner.threshold_g["x"] = 2.25
@@ -389,7 +395,7 @@ class CruiseCalibrationTests(unittest.TestCase):
                 self.assertEqual(len(rig.home_calls), homes)
                 result = rig.workflow.last_result
                 self.assertEqual(result["result"], "calibrated")
-                self.assertEqual(result["saved_threshold_g"], 3.0)
+                self.assertEqual(result["saved_threshold_g"], saved_g)
                 self.assertEqual(result["cruise_threshold_g"], expected)
                 saved = json.loads(rig.configfile.saved[(SECTION, "x_metadata")])
                 self.assertEqual(saved.get("cruise_threshold_g"), expected)

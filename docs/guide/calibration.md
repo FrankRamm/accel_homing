@@ -211,11 +211,12 @@ excess amplitude is unknown, as are native markers' true sign and peak.
 Invalid/non-finite samples and acquisition/timing faults still abort. An
 unknown range prevents automatic noise-based
 selection; an explicit, otherwise valid `START_THRESHOLD` can still be used.
-Neither value is clamped downward to fit a limit. If the final saved value
-(the qualified candidate plus the margin described under
-[Saving and ordinary homing](#saving-and-ordinary-homing)) exceeds that ceiling,
+Neither value is clamped downward to fit a limit. If the qualified candidate
+plus the 0.5 g margin described under
+[Saving and ordinary homing](#saving-and-ordinary-homing) exceeds that ceiling,
 calibration aborts without staging a model, saving configuration or publishing
-its noise PNG.
+its noise PNG. Only the raise above that margin for pre-contact readings stops
+at the ceiling instead.
 Before arming, the derived raw trigger representation must be finite and
 positive. This validates numeric
 representation rather than adding a configurable g maximum.
@@ -422,9 +423,11 @@ After the ten checks pass, ordinary calibration also looks for a lower
    is the smallest value of the calibration grid (start plus whole STEPs,
    below the start too, at least 1 g) that is at least
    `max(1.5 * p, p + 0.1)`.
-3. It is offered only below 75% of the threshold that will be saved. Otherwise
-   the console gives the numbers and no cruise threshold is saved. An axis
-   with a strong vibration spot mid-travel ends here.
+3. It is offered only below 75% of the threshold that will be saved, and
+   below the tested threshold: the check homes run at the tested threshold,
+   and only a lower cruise value is armed. Otherwise the console gives the
+   numbers and no cruise threshold is saved. An axis with a strong vibration
+   spot mid-travel ends here.
 4. Five more homes from the midpoint run at the same tested threshold with the
    candidate active once the move cruises. Each must pass the travel
    plausibility check, use the cruise threshold, and keep the travel spread of
@@ -454,8 +457,8 @@ The five homes never count towards the ten checks.
 ### Pre-contact margin
 
 Before staging the threshold, ordinary calibration (not gentle mode or
-`NOTCH=AUTO`) compares it with the largest reading before contact on the
-discovery home and the ten checks:
+`NOTCH=AUTO`) takes the largest reading before contact on the discovery home
+and the ten checks:
 
 - `noise_g`: the largest reading compared with the threshold over the whole
   move, from arming until the sensor batch that triggers, which is left out.
@@ -463,17 +466,25 @@ discovery home and the ten checks:
 - `cruise_peak_g`: the largest reading of steady travel only, as for the
   [cruise threshold](#cruise-threshold).
 
-If the larger of the two reaches 80% of the threshold being saved, the console
+The saved threshold is raised to 1.5 times the larger of the two when the
+measured impacts allow it (see
+[Saving and ordinary homing](#saving-and-ordinary-homing)). The console then
+prints `read up to ... g before contact, so the saved threshold is ... g`.
+
+If that reading still reaches 80% of the threshold being saved, the console
 prints `calibration margin warning` with both numbers and which one is larger.
+The threshold could then not be raised far enough, and the last sentence of the
+warning says why: the impacts are too weak relative to the vibration (the saved
+threshold stays at or below 80% of the weakest impact), or the sensor-range
+ceiling was reached. Ordinary homes of that axis can trigger early.
 A whole-move reading above the steady-travel one came outside steady travel,
 normally the start-up jolt: lower `homing_accel`. A steady-travel reading is
 usually the motor full-step tone, `homing_speed / rotation_distance *
 full_steps_per_rotation` (for example 350 Hz at 70 mm/s with
 `rotation_distance: 40` and 200 full steps); the warning gives that frequency
 from the rail's stepper config. Try a different `homing_speed` or the
-[notch filter](../advanced/notch.md). The warning changes nothing: the same
-threshold is saved. The numbers are saved in the model metadata as
-`pre_contact_margin`.
+[notch filter](../advanced/notch.md), then calibrate again. The numbers are
+saved in the model metadata as `pre_contact_margin`.
 
 ### Saving and ordinary homing
 
@@ -503,19 +514,33 @@ retain both pending results. Failed qualification stages no replacement.
 After the ten checks pass, add **0.5 g once** to the qualified candidate and
 stage that value as the selected axis's threshold. For example, ten checks at
 1.25 g produce a saved threshold of 1.75 g, when the measured impacts allow it.
-The saved value never exceeds 80% of the weakest measured impact: with `p` the
-smallest `impact_peak_g` of the discovery and the ten validation homes, the
-saved threshold is `min(candidate + 0.5, max(candidate, 0.8 * p))`. It is
-therefore never below the candidate the ten homes tested. For example, a 1.00 g
-candidate whose weakest impact peaked at 1.30 g saves 1.04 g, and one whose
-weakest impact peaked at 1.10 g saves the tested 1.00 g. When the margin is
-reduced, the console gives both numbers. Peaks from amplitude-limited samples
-are lower bounds, so this stays conservative. If a peak is missing, the full
-0.5 g applies. Discovery, retries and all ten checks still use the candidate
-without this final margin; a higher saved value was **not tested by those ten
-homes**. A later `SAVE_CONFIG`, restart or model reload does not add the margin
-again. Failed qualification stages no replacement threshold. Beta proposals are
-unchanged.
+
+If 1.5 times the largest reading before contact (see
+[pre-contact margin](#pre-contact-margin)) is higher than that, the saved
+threshold is raised to it, so the vibration before the stop stays clear of the
+threshold. The saved value never exceeds 80% of the weakest measured impact.
+With `p` the smallest `impact_peak_g` and `w` the largest pre-contact reading
+of the discovery and the ten validation homes, the saved threshold is
+`min(max(candidate + 0.5, 1.5 * w), max(candidate, 0.8 * p))`. It is therefore
+never below the candidate the ten homes tested. Examples:
+
+- X tested at 4.25 g, read up to 3.94 g before contact, weakest impact
+  16.02 g: saves 5.91 g (1.5 x 3.94) instead of 4.75 g.
+- Y tested at 2.5 g, read up to 2.43 g, weakest impact 3.39 g: saves 2.712 g
+  (0.8 x 3.39). The impacts are too weak to raise it further, and the
+  [margin warning](#pre-contact-margin) is printed.
+- A 1.00 g candidate whose weakest impact peaked at 1.30 g saves 1.04 g, and
+  one whose weakest impact peaked at 1.10 g saves the tested 1.00 g.
+
+When the margin is reduced or raised, the console gives the numbers. Peaks
+from amplitude-limited samples are lower bounds, so this stays conservative.
+The raise also stops at the sensor-range ceiling. If a peak is missing, the
+plain 0.5 g applies. Discovery, retries and all ten checks still use the
+candidate without this final margin; a higher saved value was **not tested by
+those ten homes**. A later `SAVE_CONFIG`, restart or model reload does not
+change the saved value, so an axis calibrated before this rule keeps its
+threshold until it is calibrated again. Failed qualification stages no
+replacement threshold. Beta proposals are unchanged.
 
 A verified cruise threshold is saved as `cruise_threshold_g` in the model
 metadata, with the evidence in `cruise_threshold_calibration` (the peaks of the
@@ -540,8 +565,12 @@ explicit option is the user's choice and is not checked.
 Console output and saved metadata distinguish `tested_threshold_g`,
 `saved_threshold_g` and `threshold_margin_g` (the applied margin, normally 0.5),
 with `saved_threshold_tested` true only when the saved value equals the tested
-one. `weakest_impact_peak_g`, `threshold_margin_reduced` and
-`impact_threshold_fraction` (0.8) record the cap. The final result's
+one. `weakest_impact_peak_g`, `threshold_margin_reduced` (margin below 0.5)
+and `impact_threshold_fraction` (0.8) record the cap.
+`threshold_margin_raised` (margin above 0.5), `pre_contact_margin_factor`
+(1.5) and `pre_contact_worst_g` record the raise; `pre_contact_margin` adds
+the level the readings asked for (`wanted_threshold_g`) and the ceiling that
+applied (`threshold_ceiling_g`, `threshold_bound`). The final result's
 `threshold_g` is the saved value; `candidate_g` remains the tested candidate.
 Stationary-noise charts continue to describe their measurement and initial-value
 hints.

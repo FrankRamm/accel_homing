@@ -86,6 +86,12 @@ GENTLE_MAX_POST_TRIGGER_MM = 0.5
 CALIBRATION_THRESHOLD_MARGIN_G = 0.5
 # The saved threshold stays at or below this share of the weakest qualifying impact.
 CALIBRATION_IMPACT_FRACTION = 0.8
+# Under that cap, the saved threshold is raised to this multiple of the largest reading
+# before contact on the qualifying homes. The cruise threshold uses the same number
+# (CRUISE_PEAK_MARGIN_FACTOR); they are separate rules and can be tuned separately.
+CALIBRATION_PRE_CONTACT_FACTOR = 1.5
+# Float slack when the applied margin is compared with CALIBRATION_THRESHOLD_MARGIN_G.
+CALIBRATION_MARGIN_TOLERANCE_G = 1e-9
 CALIBRATION_REPEATED_EARLY_HITS = 3
 CALIBRATION_MAX_SPREAD_REJECTIONS = 3
 TRAVEL_EXCESS_NOTICE_MM = 0.5
@@ -3072,7 +3078,9 @@ class AccelHomingWorkflows:
         # exact decimal arithmetic as for the noise-selected start.
         start, step = Decimal(str(session["start_threshold_g"])), Decimal(str(session["threshold_step_g"]))
         candidate = float(start + math.ceil((cruise_threshold_floor(worst) - start) / step) * step)
-        threshold = self._calibration_saved_threshold(session["candidate"], self._weakest_impact_peak(qualified))
+        # The same inputs as in _save_model, so this is the threshold that will be saved.
+        threshold = self._calibration_saved_threshold(session["candidate"], self._weakest_impact_peak(qualified),
+                                                      self._pre_contact_readings()["worst_g"])
         evidence = session["cruise_threshold_calibration"] = {
             "result": None, "reason": None, "cruise_peak_g": peaks, "worst_cruise_peak_g": worst,
             "candidate_g": candidate, "margin_factor": CRUISE_PEAK_MARGIN_FACTOR,
@@ -3087,6 +3095,14 @@ class AccelHomingWorkflows:
                        "%.6g g is not below %.0f%% of the %.6g g threshold (%.6g g); no cruise threshold "
                        "is saved" % (axis.upper(), worst, candidate, CRUISE_MAX_THRESHOLD_FRACTION * 100.0,
                                      threshold, CRUISE_MAX_THRESHOLD_FRACTION * threshold))
+            return
+        if not candidate < session["candidate"]:
+            # The check homes run at the tested threshold, and only a lower cruise value is armed.
+            # A saved threshold raised for pre-contact margin can leave room for such a candidate.
+            evidence.update(result="not_offered", reason="candidate not below the tested threshold")
+            self._info("%s cruise threshold not offered: steady travel peaked at %.6g g, so the candidate "
+                       "%.6g g is not below the tested %.6g g threshold and the check homes could not use "
+                       "it; no cruise threshold is saved" % (axis.upper(), worst, candidate, session["candidate"]))
             return
         self._validate_calibration_threshold(candidate, "cruise threshold candidate")
         checks, check_peaks = [], evidence["verification_cruise_peak_g"]
@@ -3178,8 +3194,8 @@ class AccelHomingWorkflows:
                 rates.add(round(speed / distance * steps, 1))
         return sorted(rates)
 
-    def _pre_contact_margin(self, axis, threshold):
-        """Largest pre-contact reading of the discovery and validation homes against the saved threshold."""
+    def _pre_contact_readings(self):
+        """Readings before contact on the discovery and validation homes; worst_g sets the saved threshold."""
         session = self.session
         window = [session["records"][session["candidate_attempt"] - 1]] + session["validation_records"]
 
@@ -3191,18 +3207,25 @@ class AccelHomingWorkflows:
         worst_noise = max((value for value in noise if value is not None), default=None)
         worst_cruise = max((value for value in cruise if value is not None), default=None)
         worst = max((value for value in (worst_noise, worst_cruise) if value is not None), default=None)
-        speed, accel = self._effective_homing_motion(axis)
         return {"homes": "discovery_and_validation", "noise_g": noise, "cruise_peak_g": cruise,
                 "worst_noise_g": worst_noise, "worst_cruise_peak_g": worst_cruise, "worst_g": worst,
                 "larger": (None if worst is None or worst_cruise is None else
-                           "steady_travel" if worst_cruise >= worst else "start_up"),
+                           "steady_travel" if worst_cruise >= worst else "start_up")}
+
+    def _pre_contact_margin(self, axis, readings, plan):
+        """Those readings against the threshold being saved, and what kept it from the level they ask for."""
+        worst, threshold = readings["worst_g"], plan["threshold_g"]
+        speed, accel = self._effective_homing_motion(axis)
+        return {**readings,
                 "threshold_g": threshold, "threshold_fraction": None if worst is None else worst / threshold,
                 "warning_fraction": PRE_CONTACT_WARNING_FRACTION,
                 "warning": worst is not None and worst >= PRE_CONTACT_WARNING_FRACTION * threshold,
+                "margin_factor": CALIBRATION_PRE_CONTACT_FACTOR, "wanted_threshold_g": plan["wanted_g"],
+                "threshold_ceiling_g": plan["ceiling_g"], "threshold_bound": plan["bound"],
                 "homing_speed_mm_s": speed, "homing_accel_mm_s2": accel,
                 "full_step_hz": self._full_step_hz(axis, speed)}
 
-    def _pre_contact_notice(self, axis, margin):
+    def _pre_contact_notice(self, axis, margin, weakest_peak):
         if not margin["warning"]:
             return
         speed, accel = margin["homing_speed_mm_s"], margin["homing_accel_mm_s2"]
@@ -3218,14 +3241,26 @@ class AccelHomingWorkflows:
                              "mid-travel; %s. Calibrate again after the change." % steady,
         }.get(margin["larger"], "Steady travel was not measured, so the larger source is unknown. For a start-up "
                                 "jolt, %s; for steady-travel vibration, %s." % (startup, steady))
+        # A warning means the raise to margin_factor x the largest reading was stopped short.
+        wanted = "%.6g g, %.3g x the largest reading" % (margin["wanted_threshold_g"], margin["margin_factor"])
+        if margin["threshold_bound"] == "weakest_impact":
+            limit = ("The threshold could not be raised to %s: the impacts are too weak relative to this "
+                     "vibration, and the weakest one (%.6g g) limits the saved threshold to %.6g g" % (
+                         wanted, weakest_peak, margin["threshold_ceiling_g"]))
+        elif margin["threshold_bound"] == "sensor_range":
+            limit = ("The threshold could not be raised to %s: the sensor-range ceiling limits the saved "
+                     "threshold to %.6g g" % (wanted, margin["threshold_ceiling_g"]))
+        else:
+            limit = ("The threshold was not raised to %s: an impact peak was not measured on every home, so "
+                     "nothing shows that a higher threshold is still reached" % wanted)
         cruise = margin["worst_cruise_peak_g"]
         self._info("%s calibration margin warning: before contact the discovery and validation homes read up to "
                    "%.6g g over the whole move (steady travel: %s), %.0f%% of the %.6g g threshold being "
-                   "saved (warning from %.0f%%). %s The threshold is saved unchanged" % (
+                   "saved (warning from %.0f%%). %s %s" % (
                        axis.upper(), margin["worst_noise_g"] if margin["worst_noise_g"] is not None else cruise,
                        "not measured" if cruise is None else "%.6g g" % cruise,
                        100.0 * margin["threshold_fraction"], margin["threshold_g"],
-                       100.0 * PRE_CONTACT_WARNING_FRACTION, advice))
+                       100.0 * PRE_CONTACT_WARNING_FRACTION, advice, limit))
 
     def _qualified_validation_records(self):
         """Recheck the entire current-candidate window before any config writes."""
@@ -3318,7 +3353,11 @@ class AccelHomingWorkflows:
         self._qualified_validation_records()
         exact = bool(self.gentle_homing or session.get("auto_notch"))
         weakest_peak = None if exact else self._weakest_impact_peak(qualified)
-        threshold = tested_threshold if exact else self._calibration_saved_threshold(tested_threshold, weakest_peak)
+        # Collected once: the same readings set the saved threshold and its margin report.
+        readings = None if exact else self._pre_contact_readings()
+        plan = None if exact else self._calibration_threshold_plan(tested_threshold, weakest_peak,
+                                                                   readings["worst_g"])
+        threshold = tested_threshold if exact else plan["threshold_g"]
         noise_png = None
         if session.get("deferred_noise_result") is not None:
             generation, preflight = self.owner.operation_generation, self.preflight_generation
@@ -3340,11 +3379,14 @@ class AccelHomingWorkflows:
             # Rendering can yield; the final value must still fit the current
             # sensor headroom, not just the lower threshold used by the trials.
             if not exact:
-                threshold = self._calibration_saved_threshold(tested_threshold, weakest_peak)
+                plan = self._calibration_threshold_plan(tested_threshold, weakest_peak, readings["worst_g"])
+                threshold = plan["threshold_g"]
         self._validate_calibration_threshold(threshold, "saved calibration threshold")
-        pre_contact = None if exact else self._pre_contact_margin(axis, threshold)
+        pre_contact = None if exact else self._pre_contact_margin(axis, readings, plan)
         margin = 0.0 if exact else float(Decimal(str(threshold)) - Decimal(str(tested_threshold)))
-        margin_reduced = not exact and margin != CALIBRATION_THRESHOLD_MARGIN_G
+        # Below the usual margin: the weakest-impact cap. Above it: the pre-contact raise.
+        margin_reduced = not exact and margin < CALIBRATION_THRESHOLD_MARGIN_G - CALIBRATION_MARGIN_TOLERANCE_G
+        margin_raised = not exact and margin > CALIBRATION_THRESHOLD_MARGIN_G + CALIBRATION_MARGIN_TOLERANCE_G
         excess = self._travel_excess_summary(axis, qualified)
         effective_speed, effective_accel = self._effective_homing_motion(axis)
         metadata = {"run_id": session["run_id"], **self._model_context(axis),
@@ -3384,7 +3426,10 @@ class AccelHomingWorkflows:
                     "physical_position_verified": False}
         if not exact:
             metadata.update(weakest_impact_peak_g=weakest_peak, threshold_margin_reduced=margin_reduced,
+                            threshold_margin_raised=margin_raised,
                             impact_threshold_fraction=CALIBRATION_IMPACT_FRACTION,
+                            pre_contact_margin_factor=CALIBRATION_PRE_CONTACT_FACTOR,
+                            pre_contact_worst_g=readings["worst_g"],
                             pre_contact_margin=copy.deepcopy(pre_contact))
         if self.gentle_homing:
             metadata.update(gentle_homing=True, gentle_motion_noise=copy.deepcopy(session["gentle_motion_noise"]),
@@ -3414,7 +3459,7 @@ class AccelHomingWorkflows:
         encoded_metadata = json.dumps(metadata, separators=(",", ":"), allow_nan=False)
         self._travel_excess_notice(axis, excess, "validation homes")
         if pre_contact is not None:
-            self._pre_contact_notice(axis, pre_contact)
+            self._pre_contact_notice(axis, pre_contact, weakest_peak)
         if session.get("auto_notch"):
             session["auto_notch_controller"].complete(session, metadata, qualified, noise_png)
             return
@@ -3466,6 +3511,9 @@ class AccelHomingWorkflows:
             result.update(gentle_homing=True, gentle_motion_noise=metadata["gentle_motion_noise"])
         else:
             result.update(weakest_impact_peak_g=weakest_peak, threshold_margin_reduced=margin_reduced,
+                          threshold_margin_raised=margin_raised,
+                          pre_contact_margin_factor=CALIBRATION_PRE_CONTACT_FACTOR,
+                          pre_contact_worst_g=readings["worst_g"],
                           pre_contact_margin=copy.deepcopy(pre_contact))
         if recovery is not None:
             result.update(accuracy_recovery=dict(recovery), source_accuracy=session["source_accuracy"])
@@ -3501,6 +3549,18 @@ class AccelHomingWorkflows:
                            "(never below the tested %.12g g)" % (
                                axis.upper(), weakest_peak, CALIBRATION_THRESHOLD_MARGIN_G, margin, threshold,
                                CALIBRATION_IMPACT_FRACTION * 100.0, tested_threshold))
+            if margin_raised:
+                allows = ("the sensor range allows" if plan["bound"] == "sensor_range" else
+                          "the weakest impact (%.6g g) allows" % weakest_peak)
+                times = "%.3g x that reading" % CALIBRATION_PRE_CONTACT_FACTOR
+                reached = threshold >= plan["wanted_g"] - CALIBRATION_MARGIN_TOLERANCE_G
+                self._info("%s read up to %.6g g before contact, so the saved threshold is %.12g g%s instead of "
+                           "the tested %.12g g + %.1f g; %s" % (
+                               axis.upper(), readings["worst_g"], threshold, ", %s," % times if reached else "",
+                               tested_threshold, CALIBRATION_THRESHOLD_MARGIN_G,
+                               "%s up to %.6g g" % (allows, plan["ceiling_g"]) if reached else
+                               "%s is %.6g g, but %s only up to %.6g g" % (
+                                   times, plan["wanted_g"], allows, plan["ceiling_g"])))
             self._info("%s model %s: ten qualified homes tested at %.12g g with commanded "
                        "travel spread %s mm <= %.2f mm and travel %+.3f/%+.3f/%+.3f mm (min/median/max) "
                        "beyond the midpoint-to-stop distance; staging %.12g g "
@@ -3579,7 +3639,8 @@ class AccelHomingWorkflows:
             return None
         return min(peaks)
 
-    def _calibration_saved_threshold(self, tested_threshold, weakest_peak=None):
+    def _calibration_threshold_plan(self, tested_threshold, weakest_peak=None, worst_pre_contact=None):
+        """Saved threshold of ordinary calibration, with the level and ceiling of its pre-contact raise."""
         # Always derive from the qualified candidate, never from an earlier
         # saved/staged value. Trial records continue to describe that candidate.
         threshold = float(Decimal(str(tested_threshold)) + Decimal(str(CALIBRATION_THRESHOLD_MARGIN_G)))
@@ -3587,11 +3648,25 @@ class AccelHomingWorkflows:
                 or not math.isclose(threshold - tested_threshold, CALIBRATION_THRESHOLD_MARGIN_G,
                                     rel_tol=1e-12, abs_tol=0.0)):
             raise self._error("saved calibration threshold must preserve the full finite +0.5 g margin")
+        wanted = (None if worst_pre_contact is None else
+                  float(Decimal(str(CALIBRATION_PRE_CONTACT_FACTOR)) * Decimal(str(worst_pre_contact))))
+        # Without a known weakest impact nothing proves a higher value is still reached.
+        ceiling, bound = None, "impact_unknown"
         if weakest_peak is not None:
             # Peaks of amplitude-limited samples are lower bounds, so this stays conservative.
-            threshold = min(threshold, max(tested_threshold, CALIBRATION_IMPACT_FRACTION * weakest_peak))
+            ceiling, bound = max(tested_threshold, CALIBRATION_IMPACT_FRACTION * weakest_peak), "weakest_impact"
+            threshold = min(threshold, ceiling)
+            limit = self._threshold_limit()
+            if limit is not None and limit < ceiling:
+                ceiling, bound = limit, "sensor_range"
+            if wanted is not None:
+                # Only ever a raise: never below the value the margin and the impact cap give alone.
+                threshold = max(threshold, min(wanted, ceiling))
         self._validate_calibration_threshold(threshold, "saved calibration threshold (tested threshold + 0.5 g)")
-        return threshold
+        return {"threshold_g": threshold, "wanted_g": wanted, "ceiling_g": ceiling, "bound": bound}
+
+    def _calibration_saved_threshold(self, tested_threshold, weakest_peak=None, worst_pre_contact=None):
+        return self._calibration_threshold_plan(tested_threshold, weakest_peak, worst_pre_contact)["threshold_g"]
 
     def cmd_CALIBRATE(self, gcmd):
         notch = gcmd.get("NOTCH", None)

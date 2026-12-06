@@ -154,6 +154,7 @@ class SavedThresholdCapTests(unittest.TestCase):
                                        saved, places=12)
                 for report in (result, saved_metadata):
                     self.assertTrue(report["threshold_margin_reduced"])
+                    self.assertFalse(report["threshold_margin_raised"])
                     self.assertEqual(report["weakest_impact_peak_g"], min(peaks))
                     self.assertAlmostEqual(report["threshold_margin_g"], saved - 1., places=12)
                     self.assertIs(report["saved_threshold_tested"], tested)
@@ -170,17 +171,30 @@ class SavedThresholdCapTests(unittest.TestCase):
         self.assertEqual(result["saved_threshold_g"], 1.5)
         self.assertEqual(result["threshold_margin_g"], .5)
         self.assertFalse(result["threshold_margin_reduced"])
+        self.assertFalse(result["threshold_margin_raised"])
         self.assertEqual(result["weakest_impact_peak_g"], 7.)
         self.assertFalse(any("weakest qualifying impact" in line for line in rig.output))
         workflow = rig.workflow
         self.assertEqual(workflow._calibration_saved_threshold(1., None), 1.5)
         self.assertEqual(workflow._calibration_saved_threshold(1., 1.3), 1.04)
+        # Without a reading before contact the third argument changes nothing.
+        self.assertEqual(workflow._calibration_saved_threshold(1., 1.3, None), 1.04)
         workflow.session = {"records": [{"impact_peak_g": 7.}, {"impact_peak_g": None}], "candidate_attempt": 1}
         self.assertIsNone(workflow._weakest_impact_peak([{"impact_peak_g": 7.}] * 9 + [{}]))
         self.assertIsNone(workflow._weakest_impact_peak([{"impact_peak_g": float("nan")}] * 10))
         workflow.session["records"][0]["impact_peak_g"] = "7"
         self.assertIsNone(workflow._weakest_impact_peak([{"impact_peak_g": 7.}] * 10))
         workflow.session = None
+
+    def test_usual_margin_is_neither_reduced_nor_raised_despite_binary_rounding(self):
+        # 0.7 + 0.1 is 0.7999999999999999; adding 0.5 g and subtracting it again gives 0.4999999999999999.
+        rig = Rig()
+        rig.calibrate(save=0, START_THRESHOLD=.7 + .1)
+        result = rig.workflow.last_result
+        self.assertNotEqual(result["threshold_margin_g"], .5)
+        self.assertAlmostEqual(result["threshold_margin_g"], .5, places=12)
+        self.assertEqual((result["threshold_margin_reduced"], result["threshold_margin_raised"]), (False, False))
+        self.assertFalse(any("weakest qualifying impact" in line for line in rig.output))
 
     def test_impacts_at_the_sensor_range_save_at_the_headroom_ceiling(self):
         rig = Rig()
