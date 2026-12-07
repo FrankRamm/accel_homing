@@ -311,22 +311,31 @@ agree" of the [confirmation touch](../guide/configuration.md#confirmation-touch)
 which a longer back-off does not remove.
 
 The console notice is printed when a touch was not at the stop: a touch ran
-past its candidate; a short touch was repeated neither by the touch that
-confirmed nor, being past the start of its move, by a touch that then
-lengthened the back-off short of the candidate; the touch that lengthened the
-back-off short of the candidate has no other touch from its start within its
-window; or the stop was found closer than the first trigger by more than
-1.5 mm, plus the first travel when that was below the confirmation distance
-(a home that began on its stop triggers late by up to that travel). A first
-touch of the confirmation distance or more is never read as a late trigger:
-when such a home did begin at its stop, two touches that agree nearer than it
-get the notice. Touches that lengthen the back-off and become the candidate
-count towards that distance. Two short touches that agree, with no other
-short touch from that start, the first touch as candidate and the stop within
-that distance, are logged as a home that began on its stop. The record of a
-confirmed home has `stop_confirmed`, `confirm_dist_mm` and
-`confirm_travels_mm` (every touch of that home). The printer status has
-`confirm_dist` and `cruise_suspended`.
+past its candidate; a short touch was not repeated by the touch that
+confirmed, unless it was forgotten when a touch short of the candidate
+lengthened the back-off and moved the start (one kept because the start could
+not move is compared with the confirming touch like any other); a short touch
+was not past the start of its move, or not repeated, when a touch from its
+start lengthened the back-off short of the candidate; the touch that
+lengthened the back-off short of the candidate has no later touch from its
+start within its window (a touch from before it does not count); or the stop
+was found closer than the first trigger by more than 1.5 mm, plus the first
+travel when that was below the confirmation distance (a home that began on
+its stop triggers late by up to that travel). These comparisons are between
+two touches, each with its own window. Where a touch lengthened the back-off
+short of the candidate they chain: a short touch forgotten there was compared
+with that touch only, and that touch is placed by any later one in its
+window. Triggers that step up to the stop within the window each time are
+therefore not reported, although the first can be more than one window short
+of the stop. A first touch of the confirmation distance or more is never read
+as a late trigger: when such a home did begin at its stop, two touches that
+agree nearer than it get the notice. Touches that lengthen the back-off and
+become the candidate count towards that distance. Two short touches that
+agree, with no other short touch from that start, the first touch as
+candidate and the stop within that distance, are logged as a home that began
+on its stop. The record of a confirmed home has `stop_confirmed`,
+`confirm_dist_mm` and `confirm_travels_mm` (every touch of that home). The
+printer status has `confirm_dist` and `cruise_suspended`.
 
 With a notch enabled, every armed packet is checked against the filter rate.
 For decoded batches, the packet period must be within 2%, and the interval

@@ -1318,7 +1318,8 @@ class BeaconAccelHoming:
         # false_trigger: some touch was not at the stop. late: the home began
         # on its stop, so the first trigger came late and the stop is closer.
         # unplaced: the touch that lengthened the back-off short of the
-        # candidate, as (its distance from the start in use, record).
+        # candidate, as (its distance from the start in use, record, how many
+        # short touches were remembered before it).
         false_trigger, late, unplaced = False, False, None
 
         def listed():
@@ -1355,10 +1356,12 @@ class BeaconAccelHoming:
             repeat = travel is not None and any(  # an earlier touch from this start, also past it
                 item[2] and within(travel, item[0], item[1]) for item in tried)
             # The touch that lengthened the back-off short of the candidate was at
-            # the stop if another touch from its start stopped where it did; each
-            # push in between may have lost steps of its own.
+            # the stop if a later touch from its start stopped where it did; each
+            # push in between may have lost steps of its own. A short touch from
+            # before it, kept because the start could not move, does not place it.
             strayed = unplaced is not None and travel is not None and not any(
-                within(later, *unplaced) for later in [item[0] for item in tried] + [travel])
+                within(later, *unplaced[:2])
+                for later in [item[0] for item in tried[unplaced[2]:]] + [travel])
             if strayed and (again or (past and repeat)):
                 # This touch is at the stop, so that one stopped short of it.
                 false_trigger = True
@@ -1407,7 +1410,7 @@ class BeaconAccelHoming:
                         # The short touches of the old start say nothing from the
                         # new one. With no room to move it they still count.
                         tried = []
-                    unplaced = (back, record)
+                    unplaced = (back, record, len(tried))
                 distance = grown
             elif travel is not None and travel < expected:
                 # Return to where this approach started and touch again.

@@ -280,7 +280,10 @@ Limits:
 - Two false triggers can agree. A trigger while a move starts, followed by a
   trigger at steady speed within the window of it (3 to 4.5 mm of travel), is
   confirmed away from the stop. So are two triggers at steady speed at the
-  same place. Each needs a reading over the normal threshold during steady
+  same place. After a first touch shorter than the confirmation distance, two
+  such triggers no more than that travel plus 1.5 mm before it read as a home
+  that began on its stop, and the console stays quiet. Each needs a reading
+  over the normal threshold during steady
   travel. A longer back-off does not prevent this: in the home that lengthens
   it, the touches that follow start further back, reach steady speed and can
   agree in the same way.
