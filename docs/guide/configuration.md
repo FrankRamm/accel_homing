@@ -281,7 +281,9 @@ Limits:
   trigger at steady speed within the window of it (3 to 4.5 mm of travel), is
   confirmed away from the stop. So are two triggers at steady speed at the
   same place. Each needs a reading over the normal threshold during steady
-  travel.
+  travel. A longer back-off does not prevent this: in the home that lengthens
+  it, the touches that follow start further back, reach steady speed and can
+  agree in the same way.
 - A Kalico stepper-section `min_home_dist` adds Kalico's own re-home to a
   short touch. A false trigger on the confirmation touch then ends G28 with an
   error instead of being repeated. Leave that option disabled.

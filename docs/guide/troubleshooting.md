@@ -259,7 +259,10 @@ The travels tell where it happened:
   from one start stopped at the same place, short of the trigger before them,
   and that place was taken as the stop. Either that earlier trigger was false,
   or something triggers at that position: check the home, and look for a
-  cable that snags or a damaged rail if it repeats there.
+  cable that snags or a damaged rail if it repeats there. With a first travel
+  just over the confirmation distance (for example `10.36/7.15/7.15`) it can
+  also be a home that began at its stop and triggered that late: that home is
+  correct.
 - Travels a little short of a back-off that grew (for example
   `150.00/8.50/11.50`, with `back-off is 13.00 mm until restart` in the log):
   each touch stopped within the window of the one before, but together they
@@ -310,8 +313,10 @@ travels:
 - Travels that grow by the same step (for example
   `150.00/10.00/13.00/16.00/19.00/22.00`): every touch found the stop, but
   while the move still accelerated, and the back-off grew each time. The
-  planner ramps much longer than estimated. Set `confirm_dist` to the last
-  travel plus a few millimetres, or lower `homing_speed`.
+  planner ramps much longer than estimated. The longer back-off is kept until
+  Klipper restarts, so the next G28 usually confirms. To avoid the failed
+  first home, set `confirm_dist` to the last travel plus a few millimetres,
+  or lower `homing_speed`.
 
 To home with a single, unconfirmed touch, set `confirm_dist: 0`. A false
 trigger is then accepted as the origin.

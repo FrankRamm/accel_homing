@@ -1354,8 +1354,13 @@ class BeaconAccelHoming:
             again = travel is not None and within(travel, expected, candidate)  # the candidate
             repeat = travel is not None and any(  # an earlier touch from this start, also past it
                 item[2] and within(travel, item[0], item[1]) for item in tried)
-            if again and unplaced is not None and not within(travel, *unplaced):
-                # The candidate is the stop, so that touch stopped short of it.
+            # The touch that lengthened the back-off short of the candidate was at
+            # the stop if another touch from its start stopped where it did; each
+            # push in between may have lost steps of its own.
+            strayed = unplaced is not None and travel is not None and not any(
+                within(later, *unplaced) for later in [item[0] for item in tried] + [travel])
+            if strayed and (again or (past and repeat)):
+                # This touch is at the stop, so that one stopped short of it.
                 false_trigger = True
             if past and again:
                 # Short touches this one repeats as well were at the stop too: a
@@ -1382,7 +1387,11 @@ class BeaconAccelHoming:
             if at_stop and record.get("steady_before_trigger") is False:
                 # The stop again, but nothing is proven while the move accelerates.
                 grown = self._lengthen_confirmation(axis, rail, distance)
-                false_trigger = false_trigger or bool(tried)
+                # Short touches were not at the stop, unless this touch stops short
+                # of the candidate where they did at steady speed: then they are
+                # judged with it, as the touch it replaces has just been.
+                false_trigger = false_trigger or (bool(tried) if again else strayed or not all(
+                    item[2] and within(travel, item[0], item[1]) for item in tried))
                 if again:
                     nearer += expected - travel
                     candidate, expected, back, tried, unplaced = record, grown, grown, [], None
@@ -1393,7 +1402,11 @@ class BeaconAccelHoming:
                     # the rail has room behind the candidate, so that any other
                     # place still takes two touches at steady speed.
                     moved = max(0.0, min(grown - distance, room - expected))
-                    back, expected, tried = travel + moved, expected + moved, []
+                    back, expected = travel + moved, expected + moved
+                    if moved > 0.0:
+                        # The short touches of the old start say nothing from the
+                        # new one. With no room to move it they still count.
+                        tried = []
                     unplaced = (back, record)
                 distance = grown
             elif travel is not None and travel < expected:
