@@ -279,6 +279,18 @@ selectors or other policy sources require validated credentials or
 `--no-restart`. A noninteractive SSH session never opens a password prompt;
 if authorization cannot be verified, the installer stops before file writes.
 
+### Klipper that runs as root
+
+Run the installer as the user Klipper runs as. On a host where Klipper itself
+runs as root (some vendor images, also on the system Python without a venv),
+run it as root. Root is accepted only then: the running Klipper process is
+owned by root, or its stopped system unit has no other `User=`, or, with no
+process and no unit, the checkout and main config belong to root. For any
+other Klipper, root is refused. As root the restart calls `systemctl` directly,
+without sudo. The interpreter of a root-run Klipper may be a root-owned system
+Python; PNG plotting wheels still go to the private directory in this
+checkout, never into the system packages.
+
 For a process manager the installer cannot verify, or to defer activation:
 
 ```bash
@@ -311,7 +323,7 @@ pending work before installing or updating.
 | `--config PATH` | Select the main `printer.cfg`. |
 | `--service NAME` | Select its exact systemd service. |
 | `--klippy-socket PATH` | Select its read-only Klipper API socket. |
-| `--klipper-python PATH` | Select its exact venv Python when discovery cannot establish it. |
+| `--klipper-python PATH` | Select its exact venv Python (or the system Python of a root-run Klipper) when discovery cannot establish it. |
 | `--moonraker-config PATH` | Select the Moonraker config correlated with that Klippy socket. |
 | `--accel-chip 'adxl345 toolhead'` | Select a full configured sensor section; preserve suffix case. |
 | `--generic-names` | Rename a legacy plugin section and both X/Y pin aliases transactionally; preserve calibration and reject active legacy macro/object/command references. Installation/update only. |

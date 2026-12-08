@@ -57,6 +57,49 @@ class PlottingPythonTests(unittest.TestCase):
                 with self.assertRaisesRegex(installer.InstallError, "Cannot interrogate"):
                     installer.inspect_plotting_python(self.selected(executable))
 
+    def test_root_run_klipper_may_use_a_root_owned_system_python(self):
+        # Root installs only for a Klipper that itself runs as root; that one
+        # may run on the system interpreter (no venv, prefix not writable).
+        executable = "/usr/bin/python3"
+        details = {"executable": executable, "prefix": "/usr", "base_prefix": "/usr", "cache_tag": "cpython-311",
+                   "uid": 0, "prefix_uid": 0, "writable": False, "venv_config": False}
+        selected = dict(self.selected(executable), service="klipper.service", service_scope="system", user="")
+
+        def inspect(found, uid=0, chosen=selected):
+            with mock.patch.object(installer.os, "getuid", return_value=uid, create=True),                     mock.patch.object(installer, "assert_python_instance"),                     mock.patch.object(installer.subprocess, "run", return_value=types.SimpleNamespace(
+                        returncode=0, stdout=json.dumps(found))):
+                return installer.inspect_plotting_python(chosen)
+
+        self.assertEqual(inspect(details)["command"], executable)
+        for change in ({"uid": 1000}, {"prefix_uid": 1000}, {"cache_tag": ""}, {"executable": "/usr/bin/python3.9"}):
+            with self.subTest(change=change):
+                with self.assertRaisesRegex(installer.InstallError, "root-owned interpreter"):
+                    inspect({**details, **change})
+        # Another user's Klipper, or another user installing, keeps the venv rule.
+        with self.assertRaisesRegex(installer.InstallError, "verified writable venv"):
+            inspect(details, chosen=dict(selected, user="pi"))
+        with self.assertRaisesRegex(installer.InstallError, "verified writable venv"):
+            inspect({**details, "uid": 1000, "prefix_uid": 1000}, uid=1000)
+
+    def test_root_is_refused_unless_the_selected_klipper_runs_as_root(self):
+        base = self.selected("/usr/bin/python3")
+        self.assertTrue(installer.root_run(dict(base, pid=41, uid=0)))
+        self.assertFalse(installer.root_run(dict(base, pid=41, uid=1000)))
+        self.assertTrue(installer.root_run(dict(base, service="klipper.service", service_scope="system", user="root")))
+        self.assertFalse(installer.root_run(dict(base, service="klipper.service", service_scope="system", user="pi")))
+        self.assertFalse(installer.root_run(dict(base, service="klipper.service", service_scope="user", user="")))
+        self.assertFalse(installer.root_run(base))    # paths that do not exist prove nothing
+        with mock.patch.object(installer.os, "geteuid", return_value=0, create=True),                 mock.patch.object(installer, "discover_target", return_value=dict(base, pid=41, uid=1000)),                 mock.patch.object(installer, "arguments", return_value=types.SimpleNamespace(rollback=None)):
+            with self.assertRaisesRegex(installer.InstallError, "does not run as root"):
+                installer.main([])
+        # Root restarts the service itself: no sudo in the plan or the command.
+        with mock.patch.object(installer.os, "geteuid", return_value=0, create=True),                 mock.patch.object(installer.shutil, "which", side_effect=lambda name: "/bin/" + name),                 mock.patch.object(installer, "service_identity", return_value={"pid": None, "start_time": None}),                 mock.patch.object(installer, "service_command") as command:
+            plan = installer.prepare_restart(dict(base, service="klipper.service"))
+        self.assertIsNone(plan["sudo"])
+        self.assertEqual(installer.as_root(plan), [])
+        command.assert_not_called()
+        self.assertEqual(installer.as_root({"sudo": "/bin/sudo"}), ["/bin/sudo", "-n", "-u", "root", "--"])
+
     def test_live_process_identity_mismatch_cannot_override_selected_environment(self):
         selected = self.selected(str(Path.cwd() / "venv/bin/python"))
         selected.update(pid=123, start_time="original")

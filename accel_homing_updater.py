@@ -21,7 +21,8 @@ def _current_users():
         return None
     import pwd
     uid = os.getuid()
-    return {str(uid), pwd.getpwuid(uid).pw_name}
+    # A system unit without User= runs as root and reports an empty User.
+    return {str(uid), pwd.getpwuid(uid).pw_name} | ({""} if uid == 0 else set())
 
 ORIGIN = "https://github.com/FrankRamm/accel_homing.git"
 BRANCH = "main"
@@ -671,8 +672,9 @@ def restore_publication(plan, api):
 
 
 def prepare_restart(moon, selected, api):
-    systemctl, sudo = shutil.which("systemctl"), shutil.which("sudo")
-    if not systemctl or not sudo or not moon.get("service") or moon.get("service_scope") != "system":
+    root = hasattr(os, "geteuid") and os.geteuid() == 0
+    systemctl, sudo = shutil.which("systemctl"), None if root else shutil.which("sudo")
+    if not systemctl or not (sudo or root) or not moon.get("service") or moon.get("service_scope") != "system":
         _fail(api, "automatic activation needs the unique system Moonraker service; use --no-restart for manual activation")
     identity = service_identity(moon, selected, api, systemctl)
     plan = dict(systemctl=systemctl, sudo=sudo, identity=identity,
@@ -766,7 +768,8 @@ def activate(plan, selected, restart, api, backup):
                 state["data"] = base64.b64encode(state["data"]).decode()
             if not api.state_matches(destination, state):
                 _fail(api, "installed updater files changed before activation")
-        result = api.service_command([restart["sudo"], "-n", "-u", "root", "--"] + restart["service_command"], timeout=60)
+        result = api.service_command(([] if restart["sudo"] is None else [restart["sudo"], "-n", "-u", "root", "--"])
+                                     + restart["service_command"], timeout=60)
         if result.returncode:
             _fail(api, "Moonraker restart command failed: %s" % result.stderr.strip())
         deadline = time.monotonic() + 15.0

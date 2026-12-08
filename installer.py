@@ -133,6 +133,7 @@ def proc_instances(proc_root=Path("/proc")):
                                      "running process " + process.name, int(process.name), service)
             if found:
                 found["service_scope"] = scope
+                found["uid"] = process.stat().st_uid
                 # Field 22 follows the parenthesized command, which may contain spaces.
                 try:
                     fields = (process / "stat").read_text().rsplit(") ", 1)[1].split()
@@ -172,6 +173,8 @@ def service_instances(home):
                                          str(unit), service=unit.name)
                 if found:
                     found["service_scope"] = "user" if directory == directories[-1] else "system"
+                    users = re.findall(r"^\s*User\s*=\s*(\S*)\s*$", text, re.M)
+                    found["user"] = users[-1] if users else ""
                     instances.append(found)
             except (OSError, ValueError):
                 continue
@@ -1131,7 +1134,30 @@ def sudo_has_terminal():
     return True
 
 
+def is_root():
+    return hasattr(os, "geteuid") and os.geteuid() == 0
+
+
+def root_run(selected):
+    """Whether the selected Klipper itself runs as root (the only case root may install for)."""
+    if selected.get("pid"):
+        return selected.get("uid") == 0
+    if selected.get("service"):
+        return selected.get("service_scope") == "system" and selected.get("user") in ("", "root", "0")
+    try:
+        return os.stat(str(selected["repo"])).st_uid == 0 and os.stat(str(selected["config"])).st_uid == 0
+    except OSError:
+        return False
+
+
+def as_root(plan):
+    # Root needs no sudo; any other user runs the exact command through it.
+    return [] if plan.get("sudo") is None else [plan["sudo"], "-n", "-u", "root", "--"]
+
+
 def restart_permission(plan, acquire=False):
+    if plan.get("sudo") is None:
+        return
     # Listing permission alone never proves passwordless execution. A cached
     # validation or an explicit NOPASSWD tag for this root command is required.
     validation_command = [plan["sudo"], "-n", "-u", "root", "-v"]
@@ -1158,8 +1184,8 @@ def restart_permission(plan, acquire=False):
 
 
 def prepare_restart(selected):
-    systemctl, sudo = shutil.which("systemctl"), shutil.which("sudo")
-    if not systemctl or not sudo:
+    systemctl, sudo = shutil.which("systemctl"), None if is_root() else shutil.which("sudo")
+    if not systemctl or not (sudo or is_root()):
         raise InstallError("Automatic restart requires systemctl and sudo. Use --no-restart for manual host activation.")
     identity = service_identity(selected, systemctl)
     if (identity["pid"] != selected.get("pid")
@@ -1219,7 +1245,7 @@ def activate_install(selected, plan, backup=None):
         # No interactive authentication, filesystem writes or waits occur between
         # the last idle proof and sending this restart request.
         attempted = True
-        result = service_command([plan["sudo"], "-n", "-u", "root", "--"] + plan["service_command"], timeout=45)
+        result = service_command(as_root(plan) + plan["service_command"], timeout=45)
         if result.returncode:
             raise InstallError("systemctl restart failed (exit %s): %s" % (result.returncode, result.stderr.strip()))
         after = restarted_process(selected, plan)
@@ -1523,7 +1549,15 @@ def inspect_plotting_python(selected, explicit=None):
     except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
         raise InstallError("Cannot interrogate selected Klipper Python %s: %s" % (executable, exc))
     uid = os.getuid() if hasattr(os, "getuid") else None
-    if (not isinstance(details, dict) or details.get("uid") != uid or uid == 0
+    if uid == 0 and root_run(selected):
+        # Klipper itself runs as root, possibly on the system Python. Plot
+        # wheels still go to this checkout's private directory, never the prefix.
+        if (not isinstance(details, dict) or details.get("uid") != 0 or details.get("prefix_uid") != 0
+                or not details.get("cache_tag")
+                or _lexical_python(details.get("executable", "")) != executable):
+            raise InstallError("Selected Python %s is not a verified root-owned interpreter of the root-run "
+                               "Klipper. No global pip fallback is permitted." % executable)
+    elif (not isinstance(details, dict) or details.get("uid") != uid or uid == 0
             or details.get("prefix_uid") != uid or details.get("writable") is not True
             or details.get("venv_config") is not True or not details.get("cache_tag")
             or details.get("prefix") == details.get("base_prefix")
@@ -1612,9 +1646,10 @@ def main(argv=None):
     args = arguments(argv)
     if args.rollback:
         rollback(args.rollback)
-    if hasattr(os, "geteuid") and os.geteuid() == 0:
-        raise InstallError("Run as the Klipper service user, not root. Only the detected host-service restart uses sudo.")
     selected = discover_target(args)
+    if is_root() and not root_run(selected):
+        raise InstallError("Run as the Klipper service user, not root: the selected Klipper does not run as root. "
+                           "Root may install only for a Klipper that itself runs as root.")
     print("Checkout: %s\nMain config: %s\nDetection: %s\nService: %s\nExecutable: %s" %
           (selected["repo"], selected["config"], selected["origin"], selected["service"] or "none", selected["executable"] or "stopped host"))
     if args.uninstall:
