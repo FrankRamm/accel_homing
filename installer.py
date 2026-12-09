@@ -1512,6 +1512,12 @@ def _lexical_python(value):
     return os.path.abspath(str(path))
 
 
+def moonraker_can_update(selected, python=None):
+    """Moonraker's update manager fails to load unless Klipper's Python is in a virtualenv."""
+    executable = selected.get("executable") or python
+    return not executable or (Path(_lexical_python(executable)).parent.parent / "bin/activate").is_file()
+
+
 def assert_python_instance(selected, executable):
     if selected.get("pid"):
         matches = [item for item in proc_instances() if item.get("pid") == selected["pid"]]
@@ -1684,6 +1690,10 @@ def main(argv=None):
         raise InstallError("This instance has a managed Moonraker updater. Uninstall its managed registration "
                            "before switching to --no-update-manager; otherwise UI updates would target code "
                            "that Klipper no longer loads. No printer files changed.")
+    if not args.no_update_manager and not moonraker_can_update(selected, args.klipper_python):
+        raise InstallError("Moonraker's update manager cannot load here: Klipper runs on a Python outside a "
+                           "virtualenv, which Moonraker rejects. Install with --no-update-manager and update with "
+                           "git pull. No printer files changed.")
     updater_api = None if args.no_update_manager else load_updater()
     updater = None
     planning_args = updater_api.migration_args(selected, args, uninstall_api()) if updater_api else args

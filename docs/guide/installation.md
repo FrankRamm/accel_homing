@@ -291,6 +291,11 @@ without sudo. The interpreter of a root-run Klipper may be a root-owned system
 Python; PNG plotting wheels still go to the private directory in this
 checkout, never into the system packages.
 
+Moonraker's update manager does not load when Klipper's Python is outside a
+virtualenv. On such a host the installer refuses the managed registration:
+install with `--no-update-manager` and update with `git pull` in the checkout,
+then restart Klipper while idle.
+
 For a process manager the installer cannot verify, or to defer activation:
 
 ```bash

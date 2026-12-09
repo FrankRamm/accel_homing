@@ -100,6 +100,18 @@ class PlottingPythonTests(unittest.TestCase):
         command.assert_not_called()
         self.assertEqual(installer.as_root({"sudo": "/bin/sudo"}), ["/bin/sudo", "-n", "-u", "root", "--"])
 
+    def test_update_manager_needs_klipper_python_in_a_virtualenv(self):
+        with tempfile.TemporaryDirectory() as temp:
+            venv = Path(temp) / "venv/bin"
+            venv.mkdir(parents=True)
+            (venv / "activate").write_text("")
+            system = Path(temp) / "usr/bin"
+            system.mkdir(parents=True)
+            self.assertTrue(installer.moonraker_can_update({"executable": str(venv / "python")}))
+            self.assertFalse(installer.moonraker_can_update({"executable": str(system / "python3")}))
+            self.assertFalse(installer.moonraker_can_update({"executable": None}, str(system / "python3")))
+            self.assertTrue(installer.moonraker_can_update({"executable": None}))
+
     def test_live_process_identity_mismatch_cannot_override_selected_environment(self):
         selected = self.selected(str(Path.cwd() / "venv/bin/python"))
         selected.update(pid=123, start_time="original")

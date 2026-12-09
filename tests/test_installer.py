@@ -1614,6 +1614,8 @@ class RestartFixture(unittest.TestCase):
                              executable=(self.home / "venv/bin/python").as_posix())
         self.processes = [dict(self.selected)]
         executable = self.selected["executable"]
+        (self.home / "venv/bin").mkdir(parents=True, exist_ok=True)
+        (self.home / "venv/bin/activate").write_text("")    # what Moonraker requires of a venv
         command = " ".join(shlex.quote(value) for value in (
             executable, (self.repo / "klippy/klippy.py").as_posix(), self.config.as_posix(),
             "-a", self.selected["socket"].as_posix()))
