@@ -515,10 +515,20 @@ not 3200, or `mcu_trigger` is set as well. Compare the pin with the
 **What you see:** `MCU trigger switched off until Klipper restarts`, and
 homing goes on.
 
-The chip reported a reading over its threshold while the toolhead was at
-rest, or one of its registers could not be written. Homing continues through
-the host. Check the pin and `interrupt_output` against the board, and please
-report it with the board and the Klipper or Kalico version.
+The console line names the reason, and homing continues through the host:
+
+- `... reads high while the chip's interrupt is off`, `... does not follow
+  the chip's interrupt output` or `... stays high after the chip's interrupt
+  was cleared`: the [wiring check](../advanced/interrupt-pin.md#wiring-check)
+  failed. That pin is not the chip's interrupt output on this board. Correct
+  `interrupt_pin`, or comment it out.
+- `... follows the chip's int2 output, not int1; set interrupt_output: int2`:
+  set `interrupt_output` to the value it names.
+- The chip reported a reading over its threshold while the toolhead was at
+  rest, or one of its registers could not be written.
+
+If the installer set the pin, please report it with the board and the
+Klipper or Kalico version: it recognised the board wrongly.
 
 The two rejected homes and the `Communication timeout during homing` under
 [MCU trigger](#mcu-trigger) apply here in the same way.

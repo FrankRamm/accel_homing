@@ -30,6 +30,9 @@ Only simulated so far. Try it supervised.
 
 ## Boards
 
+The installer recognises these boards by the pins of their `[adxl345]`
+section and sets the two options itself.
+
 | Board | `interrupt_pin` | `interrupt_output` | Where the pin comes from |
 | --- | --- | --- | --- |
 | Cartographer V4 | `NAME:PA1` | `int2` | Cartographer's Klipper setup page |
@@ -47,18 +50,48 @@ the ADXL345 and Klipper does not start with it.
 
 ## Set it up
 
+On the boards above there is nothing to set. `install.sh` writes the two
+lines into the plugin section and names the board and the pin in its output:
+
 ```ini
 [accel_homing]
 interrupt_pin: cartographer:PA1
 interrupt_output: int2
 ```
 
-Restart Klipper. `ACCEL_HOMING_STATUS` shows `MCU trigger on (interrupt_pin:
-...)`.
+- It does that on a fresh installation and when it is run again on an
+  existing one. The section is the existing `[accel_homing]` wherever it is,
+  or the new one in `accel_homing.cfg`.
+- It leaves the lines out, and says why, when `rate` of the `[adxl345]`
+  section is not 3200 or the pin is already used elsewhere in the
+  configuration.
+- It never changes an `interrupt_pin`, `interrupt_output` or `mcu_trigger`
+  that is already in the section.
+- To keep it off, comment the `interrupt_pin` line out, which the installer
+  then leaves alone, or install with `--no-interrupt-pin`.
+
+On another board that has the connection, write the two lines yourself and
+restart Klipper.
+
+`ACCEL_HOMING_STATUS` shows `MCU trigger on (interrupt_pin: ...)`. Until the
+first home it adds that the pin is still to be checked.
 
 Klipper does not start, and names the reason, when the pin is already used
 by another section, is on another MCU than the ADXL345, when the sensor is
 not an ADXL345 at 3200 Hz, or when `mcu_trigger` is set as well.
+
+## Wiring check
+
+Nothing is armed before the plugin has seen the pin follow the chip. Once
+after each Klipper start, before the first home and with the toolhead at
+rest, it makes the chip raise its interrupt output on gravity alone and looks
+at the pin: low while the chip's interrupt is off, high when the configured
+output is raised, low again afterwards. Nothing moves for it.
+
+If the pin does not behave like that, the console says which step failed,
+the feature stays off until Klipper restarts and homing continues through
+the host. No home fails for it. When the pin follows the chip's other output,
+the line names the `interrupt_output` to set.
 
 ## What changes
 
@@ -103,9 +136,10 @@ cases break that and fail the home, with no position set:
 After either, it stays off until Klipper restarts and homing continues
 through the host.
 
-Two more cases switch it off until restart without failing a home, with a
-console line: the chip reports a reading over its threshold while the
-toolhead is at rest, or one of its registers cannot be written.
+Three more cases switch it off until restart without failing a home, with a
+console line: the [wiring check](#wiring-check) fails, the chip reports a
+reading over its threshold while the toolhead is at rest, or one of its
+registers cannot be written.
 
 Please report any of these with the board, the Klipper or Kalico version and
 the `mcu_trigger` entry of that home.

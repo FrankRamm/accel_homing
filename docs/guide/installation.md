@@ -244,6 +244,14 @@ A positive stepper-section `min_home_dist` value is copied into the plugin
 section as `<axis>_min_home_dist`: the existing `[accel_homing]` or
 `[beacon_accel_homing]` section wherever it is, or the new section in
 `accel_homing.cfg` on a fresh installation.
+On a board that connects the ADXL345's interrupt output to its MCU, and that
+the installer recognises by the pins of its `[adxl345]` section, it also adds
+`interrupt_pin` and `interrupt_output` to that plugin section, and prints the
+board and the pin. The chip then stops homing moves itself; see
+[Interrupt pin](../advanced/interrupt-pin.md) for the boards. An
+`interrupt_pin`, `interrupt_output` or `mcu_trigger` that is already there,
+also a commented-out `interrupt_pin`, is left as it is, and
+`--no-interrupt-pin` skips it.
 Existing `run_current`, thresholds, Z/probe settings, unrelated macros and other
 axes are preserved. Default installation preserves configured homing speeds;
 `--homing-speed` explicitly requests a speed change. An update does not infer
@@ -335,6 +343,7 @@ pending work before installing or updating.
 | `--klipper-python PATH` | Select its exact venv Python (or the system Python of a root-run Klipper) when discovery cannot establish it. |
 | `--moonraker-config PATH` | Select the Moonraker config correlated with that Klippy socket. |
 | `--accel-chip 'adxl345 toolhead'` | Select a full configured sensor section; preserve suffix case. |
+| `--no-interrupt-pin` | Do not set [`interrupt_pin`](../advanced/interrupt-pin.md) on a recognised ADXL345 board. |
 | `--generic-names` | Rename a legacy plugin section and both X/Y pin aliases transactionally; preserve calibration and reject active legacy macro/object/command references. Installation/update only. |
 | `--axes x,y`, `--axes x`, `--axes y` | Install both axes by default, or only the selected axis. |
 | `--homing-speed N` | Explicitly replace selected-axis homing speeds in mm/s. |

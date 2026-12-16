@@ -464,7 +464,8 @@ the chip's interrupt output to their MCU. The chip then stops the homing move
 through that pin, on stock firmware, without the host in between. The normal
 detector still sets the position. See
 [Interrupt pin](../advanced/interrupt-pin.md) for the boards and their pins
-before setting it.
+before setting it. On the boards listed there the installer sets both options
+itself.
 
 | Option | Default | Meaning |
 | --- | --- | --- |

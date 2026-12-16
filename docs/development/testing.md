@@ -38,7 +38,7 @@ PYTHONPATH=tests python3 -B -m unittest -v \
 
 # Installation/update transactions in disposable local directories.
 PYTHONPATH=tests python3 -B -m unittest -v \
-  test_installer test_updater test_bootstrap_short
+  test_installer test_installer_interrupt test_updater test_bootstrap_short
 ```
 
 Use the full discovery command above before reporting the integrated result.

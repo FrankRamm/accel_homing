@@ -2085,6 +2085,8 @@ class BeaconAccelHoming:
             self.toolhead.wait_moves()
             if not self.homing_active or self.session_axes is not session_axes:
                 raise self.printer.command_error("accel_homing: homing preparation cancelled")
+            # Once per start, at rest: is interrupt_pin really the chip's output?
+            self.mcu_trigger.check_wiring()
             axis = next(iter(self.session_axes))
             # The toolhead stands still: collect garbage now if it is due, and
             # hold collection until this move is disarmed. EXPERIMENT applies

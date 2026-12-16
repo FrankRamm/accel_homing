@@ -332,6 +332,17 @@ At config time the pin is reserved through `pins.lookup_pin` and becomes a
 `config_endstop` object on the accelerometer's MCU. No Klipper endstop
 object is created for it, so it has no trsync of its own.
 
+Before the first homing reference after a start, with the toolhead at rest,
+`check_wiring` proves that the pin is that output. It needs `POWER_CTL` to
+show the chip measuring, and otherwise waits for the next move. It clears
+`INT_ENABLE` and `INT_SOURCE` and reads the pin through `endstop_query_state`:
+low. It sets `THRESH_ACT` 1 and all three axes in `ACT_INACT_CTL`, so that
+gravity is activity, sends that to the configured output and reads the pin up
+to three times: high. It clears both again: low. A pin that fails one of
+these, or a check that cannot run, switches the feature off until restart;
+when the other output raises the pin instead, the message names it. Until
+the check has passed, `arm` leaves every move to the host.
+
 `home_start` programs the chip after the dispatch has started, with the
 toolhead at rest, through the driver's `set_reg` and `read_reg`. Each of
 those waits for the chip's answer, so a move that starts less than 0.1 s
@@ -366,6 +377,16 @@ onset sample. After the move the pin check and `INT_ENABLE` are cleared.
 The record's `mcu_trigger` has `source: interrupt_pin` and
 `threshold_steps`; `value` stays empty, since the chip does not report the
 reading it fired on.
+
+`installer.py` sets the two options for the boards in its `INTERRUPT_BOARDS`
+table. A board is one whose `[adxl345]` section has exactly the chip select
+and SPI pins, or the bus, of the maker's sample configuration, all on one
+named MCU; a Cartographer in addition needs a `[cartographer]` or `[scanner]`
+section on that MCU. `plan_interrupt_pin` adds nothing when the plugin
+section already has `interrupt_pin`, `interrupt_output` or `mcu_trigger`, or
+a commented-out `interrupt_pin`, when `rate` is not 3200, or when the target
+pin appears anywhere else in the configuration or in a `[board_pins]` alias.
+It never raises: what it cannot read leaves the options out.
 
 ## Trigger position between samples
 

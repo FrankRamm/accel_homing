@@ -38,10 +38,13 @@ MCU_ARM_DELAY = 0.002       # s after arm before the MCU compares: its FIFO then
 MCU_DISARM = 255            # axis number that disarms
 MCU_EARLY_TOLERANCE = 0.0005    # s an MCU stop may precede the batch onset sample (clock estimates)
 # ADXL345 activity interrupt, from its datasheet (Interrupts, Register Definitions).
-REG_THRESH_ACT, REG_ACT_INACT_CTL = 0x24, 0x27
+REG_THRESH_ACT, REG_ACT_INACT_CTL, REG_POWER_CTL = 0x24, 0x27, 0x2D
 REG_INT_ENABLE, REG_INT_MAP, REG_INT_SOURCE = 0x2E, 0x2F, 0x30
 INT_ACTIVITY = 0x10         # bit D4 of INT_ENABLE, INT_MAP and INT_SOURCE
 ACT_X_ENABLE = 0x40         # ACT_INACT_CTL: D6 X, D5 Y, D4 Z; D7 clear compares the reading itself
+ACT_ALL_AXES = 0x70
+POWER_MEASURE = 0x08        # POWER_CTL bit D3: the chip is measuring
+WIRING_LOOKS = 3            # looks at the pin for the chip's output to show on it
 ACT_COUNTS = 16             # chip counts per THRESH_ACT step: 62.5 mg at 3.9 mg per count
 ACT_STEPS_MAX = 255
 INTERRUPT_RATE = 3200       # Hz; only there the chip compares the samples the driver reads
@@ -525,6 +528,9 @@ class McuTrigger:
         """The MCU an endstop of this module creates its homing dispatch on."""
         return stepper_mcu if self.mcu is None else self.mcu
 
+    def check_wiring(self):
+        """Reactor thread, before a homing reference. Nothing to check with the patch."""
+
     def connect(self, queue_for):
         """Reactor thread at connect. Returns a reason if the firmware lacks the patch."""
         if self.off is not None:
@@ -668,6 +674,11 @@ class InterruptTrigger(McuTrigger):
     fires on is over the detector's limit as well. That holds at 3200 Hz
     only, where the readings the chip compares are the samples the driver
     gets; at lower rates the chip sees peaks the samples do not show.
+
+    Nothing is armed before the pin has been seen to follow the chip: once
+    after each start, at rest, the chip is made to raise its output on
+    gravity alone. A pin that does not follow it switches this off until
+    restart, and homing continues through the host.
     """
 
     OPTION = "interrupt_pin"
@@ -680,6 +691,7 @@ class InterruptTrigger(McuTrigger):
         self.pin, self.output = pin, output
         self.oid = self.mcu_pin = None
         self.sample_ticks = self.rest_ticks = None
+        self.wired = None           # True once the pin was seen to follow the chip, False if not
 
     def setup(self, sensor, name):
         """Config time. Returns a reason if this sensor or pin cannot be used."""
@@ -719,6 +731,81 @@ class InterruptTrigger(McuTrigger):
         except Exception as exc:
             return str(exc)
         return None
+
+    def _pin(self):
+        return bool(self.query_cmd.send([self.oid])["pin_value"])
+
+    def _raises(self, output):
+        """Does the pin go high when the chip raises this output? Leaves it raised."""
+        sensor = self.sensor
+        sensor.set_reg(REG_INT_ENABLE, 0x00)
+        sensor.read_reg(REG_INT_SOURCE)
+        sensor.set_reg(REG_INT_MAP, INT_ACTIVITY if output == "int2" else 0x00)
+        sensor.set_reg(REG_INT_ENABLE, INT_ACTIVITY)
+        return any(self._pin() for _ in range(WIRING_LOOKS))
+
+    def _interrupt_off(self):
+        self.sensor.set_reg(REG_INT_ENABLE, 0x00)
+        self.sensor.read_reg(REG_INT_SOURCE)        # reading it clears the event
+
+    def _wiring(self):
+        """Why the pin is not the chip's interrupt output, or None.
+
+        None also when the chip is not measuring yet; self.wired then stays
+        unset and the next move checks again.
+        """
+        sensor = self.sensor
+        if self.query_cmd is None or not sensor.read_reg(REG_POWER_CTL) & POWER_MEASURE:
+            return None
+        self._interrupt_off()
+        if self._pin():
+            return "%s reads high while the chip's interrupt is off" % self.pin
+        # Gravity is over the lowest threshold on some axis, so the chip
+        # raises its output without any motion.
+        sensor.set_reg(REG_THRESH_ACT, 1)
+        sensor.set_reg(REG_ACT_INACT_CTL, ACT_ALL_AXES)
+        if not self._raises(self.output):
+            other = INTERRUPT_OUTPUTS[self.output == INTERRUPT_OUTPUTS[0]]
+            if self._raises(other):
+                return ("%s follows the chip's %s output, not %s; set interrupt_output: %s"
+                        % (self.pin, other, self.output, other))
+            return "%s does not follow the chip's interrupt output" % self.pin
+        self._interrupt_off()
+        if self._pin():
+            return "%s stays high after the chip's interrupt was cleared" % self.pin
+        self.wired = True
+        return None
+
+    def check_wiring(self):
+        """Reactor thread, toolhead at rest, before a homing reference: once per start."""
+        if self.wired is not None or self.stopped is not None:
+            return
+        try:
+            problem = self._wiring()
+        except Exception as exc:
+            problem = "the wiring check could not run (%s)" % exc
+        if problem is None:
+            return
+        self.wired = False
+        try:
+            self._interrupt_off()
+        except Exception:
+            logging.exception("accel_homing: could not switch the accelerometer interrupt off")
+        self.stopped = "off until restart: " + problem
+        self.owner._notice("accel_homing: MCU trigger switched off until Klipper restarts: %s."
+                           " Homing continues through the host. Check interrupt_pin and"
+                           " interrupt_output in [accel_homing], or remove them" % problem)
+
+    def _unsupported(self, endstop, attempt):
+        reason = McuTrigger._unsupported(self, endstop, attempt)
+        if reason is None and self.wired is not True:
+            return "the pin has not been checked against the chip yet"
+        return reason
+
+    def describe(self):
+        if self.stopped is None and self.wired is None:
+            return "on (the pin is checked against the chip at the next home)"
+        return McuTrigger.describe(self)
 
     def _steps(self, attempt):
         """Chip axis and THRESH_ACT value that never fire below the detector's limit."""
@@ -837,7 +924,7 @@ class InterruptTrigger(McuTrigger):
 
     def get_status(self):
         return dict(McuTrigger.get_status(self), source="interrupt_pin", pin=self.pin,
-                    output=self.output)
+                    output=self.output, wired=self.wired)
 
 
 class _FirstLease:

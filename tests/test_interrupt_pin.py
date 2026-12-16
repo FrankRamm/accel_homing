@@ -18,6 +18,7 @@ HIT, FREQ = patched.HIT, patched.FREQ
 PIN = "toolhead:gpio21"
 THRESH_ACT, ACT_CTL = stop.REG_THRESH_ACT, stop.REG_ACT_INACT_CTL
 ENABLE, MAP, SOURCE = stop.REG_INT_ENABLE, stop.REG_INT_MAP, stop.REG_INT_SOURCE
+POWER = stop.REG_POWER_CTL
 REST_TICKS = int(round(stop.PIN_REST_TIME * FREQ))
 NO_HOMES = {"mcu_first": 0, "host_first": 0, "host_only": 0, "disagreed": 0}
 
@@ -29,6 +30,15 @@ class Board(patched.Board):
         self.endstops = endstops
         self.state = {"homing": 0, "next_clock": 0, "pin_value": 0}
         self.oids, self.callbacks, self.config = 20, [], []
+        self.level = lambda: 0          # what the pin reads when no test has set it
+
+    def lookup_query_command(self, fmt, response, oid=None, cq=None):
+        self._known(fmt)
+
+        def send(args):
+            self.sent.append({"cmd": fmt.split()[0], "queue": cq, "args": list(args)})
+            return dict(self.state, oid=oid, pin_value=self.state["pin_value"] or self.level())
+        return types.SimpleNamespace(send=send)
 
     def _known(self, fmt):
         super()._known(fmt)
@@ -56,10 +66,32 @@ class Chip(fast.FakeBulkSensor):
         self.mcu = Board("toolhead", self.mcu._serial, endstops)
         if axes_map is not None:
             self.axes_map = axes_map
-        self.registers, self.log = {}, []
-        self.source = 0                 # what INT_SOURCE answers
+        self.registers, self.log = {POWER: 0x08}, []
+        self.source = None              # what INT_SOURCE answers, when a test fixes it
         self.failing = None             # register whose write fails
         self.slow = None                # (reactor, seconds each register access takes)
+        self.wire = "int1"              # the chip output the board connects to the pin
+        self.stuck = None               # a pin level that ignores the chip
+        self.sticky = False             # a pin that stays high once it was raised
+        self.rest = (0.5, 1.0, 1000.0)  # resting chip counts; one count is 1 mg here
+        self.mcu.level = self.pin_level
+
+    def active(self):
+        """The chip's activity interrupt, as its datasheet describes it."""
+        enabled = self.registers.get(ENABLE, 0) & 0x10
+        axes = self.registers.get(ACT_CTL, 0)
+        limit = self.registers.get(THRESH_ACT, 0) * stop.ACT_COUNTS
+        return bool(enabled and any(axes & (0x40 >> axis) and abs(self.rest[axis]) > limit
+                                    for axis in range(3)))
+
+    def pin_level(self):
+        if self.stuck is not None:
+            return self.stuck
+        output = "int2" if self.registers.get(MAP, 0) & 0x10 else "int1"
+        high = self.active() and output == self.wire
+        if high and self.sticky:
+            self.stuck = 1
+        return int(high)
 
     def _wait(self):
         if self.slow is not None:
@@ -75,11 +107,17 @@ class Chip(fast.FakeBulkSensor):
     def read_reg(self, reg):
         self._wait()
         self.log.append(("read", reg))
-        return self.source if reg == SOURCE else self.registers.get(reg, 0)
+        if reg == SOURCE:
+            return (0x82 | (0x10 if self.active() else 0)) if self.source is None else self.source
+        return self.registers.get(reg, 0)
 
 
-def make(options=None, sensor=None, name="adxl345 toolhead", connect=True, pin=PIN):
-    """Generic owner with interrupt_pin and an X endstop whose stepper is on another MCU."""
+def make(options=None, sensor=None, name="adxl345 toolhead", connect=True, pin=PIN, check=True):
+    """Generic owner with interrupt_pin and an X endstop whose stepper is on another MCU.
+
+    With `check` the pin has been checked against the chip, as the first
+    homing reference after a start does, and that traffic is forgotten.
+    """
     sensor = sensor or Chip()
     printer = FakePrinter(FakeToolhead(), make_beacon())
     printer.objects[name] = sensor
@@ -108,6 +146,10 @@ def make(options=None, sensor=None, name="adxl345 toolhead", connect=True, pin=P
         obj.threshold_g["x"] = 2.0
         obj._notice = mock.Mock()
         obj._start_stream()
+        if check:
+            obj.mcu_trigger.check_wiring()
+            del sensor.log[:]
+            sensor.mcu.sent[:] = [m for m in sensor.mcu.sent if m["cmd"] != "endstop_query_state"]
     return obj, sensor, endstop, main
 
 
@@ -147,9 +189,14 @@ class SetupTest(unittest.TestCase):
         self.assertEqual([t.get_mcu() for t in endstop._dispatch._trsyncs], [sensor.mcu, main])
         self.assertEqual(trigger.describe(), "on")
         self.assertEqual(obj.get_status(0.0)["mcu_trigger"],
-                         {"enabled": True, "reason": None, "homes": NO_HOMES,
-                          "source": "interrupt_pin", "pin": PIN, "output": "int1"})
-        self.assertEqual(sensor.log, [])                        # the chip is left alone until a home
+                         {"enabled": True, "reason": None, "homes": NO_HOMES, "source": "interrupt_pin",
+                          "pin": PIN, "output": "int1", "wired": True})
+        # Until the first home the chip is left alone and nothing is armed.
+        obj, sensor, endstop, main = make(check=False)
+        self.assertEqual(sensor.log, [])
+        self.assertEqual(obj.mcu_trigger.describe(),
+                         "on (the pin is checked against the chip at the next home)")
+        self.assertIsNone(obj.get_status(0.0)["mcu_trigger"]["wired"])
 
     def test_status_command_names_the_option(self):
         obj, sensor, endstop, main = make()
@@ -193,6 +240,125 @@ class SetupTest(unittest.TestCase):
             make(sensor=Chip(endstops=False))
 
 
+class WiringTest(unittest.TestCase):
+    """Before anything is armed, the pin must be seen to follow the chip."""
+
+    def unchecked(self, output="int1", **chip):
+        sensor = Chip()
+        for name, value in chip.items():
+            setattr(sensor, name, value)
+        return make({"interrupt_output": output}, sensor=sensor, check=False)
+
+    def looks(self, sensor):
+        return len(sensor.mcu.of("endstop_query_state"))
+
+    def assert_off(self, obj, sensor, endstop, problem):
+        self.assertIs(obj.mcu_trigger.wired, False)
+        self.assertEqual(obj.mcu_trigger.stopped, "off until restart: " + problem)
+        notice = obj._notice.call_args[0][0]
+        self.assertIn("MCU trigger switched off until Klipper restarts: " + problem, notice)
+        self.assertIn("Homing continues through the host", notice)
+        self.assertEqual(sensor.registers[ENABLE], 0x00)        # the chip's interrupt is off again
+        # Homes go on through the host; the chip and the pin are left alone.
+        before, sent = list(sensor.log), len(sensor.mcu.sent)
+        attempt = armed(obj, sensor, endstop)
+        self.assertIsNone(attempt.mcu_trigger)
+        self.assertEqual(attempt.mcu_trigger_skipped, obj.mcu_trigger.stopped)
+        obj.mcu_trigger.check_wiring()
+        self.assertEqual((sensor.log, len(sensor.mcu.sent)), (before, sent))
+
+    def test_gravity_raises_the_chips_output_and_the_pin_follows(self):
+        for output in ("int1", "int2"):
+            with self.subTest(output):
+                obj, sensor, endstop, main = self.unchecked(output, wire=output)
+                obj.mcu_trigger.check_wiring()
+                routed = 0x10 if output == "int2" else 0x00
+                self.assertEqual(sensor.log, [
+                    ("read", POWER),
+                    ("set", ENABLE, 0x00), ("read", SOURCE),                    # off: the pin is low
+                    ("set", THRESH_ACT, 1), ("set", ACT_CTL, 0x70),             # gravity is over 62.5 mg
+                    ("set", ENABLE, 0x00), ("read", SOURCE), ("set", MAP, routed),
+                    ("set", ENABLE, 0x10),                                      # raised: the pin is high
+                    ("set", ENABLE, 0x00), ("read", SOURCE)])                   # off: the pin is low again
+                self.assertEqual(self.looks(sensor), 3)
+                self.assertIs(obj.mcu_trigger.wired, True)
+                self.assertEqual(obj.mcu_trigger.describe(), "on")
+                obj._notice.assert_not_called()
+                self.assertEqual(sensor.mcu.of("endstop_home"), [])             # nothing was armed for it
+                # It is done once per start.
+                before = list(sensor.log)
+                obj.mcu_trigger.check_wiring()
+                self.assertEqual(sensor.log, before)
+                self.assertIsNotNone(armed(obj, sensor, endstop).mcu_trigger)
+
+    def test_pin_on_the_chips_other_output_names_the_setting(self):
+        obj, sensor, endstop, main = self.unchecked("int1", wire="int2")
+        obj.mcu_trigger.check_wiring()
+        self.assert_off(obj, sensor, endstop, "toolhead:gpio21 follows the chip's int2 output, not int1;"
+                                              " set interrupt_output: int2")
+        obj, sensor, endstop, main = self.unchecked("int2", wire="int1")
+        obj.mcu_trigger.check_wiring()
+        self.assertIn("set interrupt_output: int1", obj.mcu_trigger.stopped)
+
+    def test_pin_that_is_not_the_chips_output(self):
+        obj, sensor, endstop, main = self.unchecked(wire=None)
+        obj.mcu_trigger.check_wiring()
+        self.assertEqual(self.looks(sensor), 1 + 2 * stop.WIRING_LOOKS)
+        self.assert_off(obj, sensor, endstop, "toolhead:gpio21 does not follow the chip's interrupt output")
+
+    def test_pin_that_is_high_by_itself(self):
+        obj, sensor, endstop, main = self.unchecked(stuck=1)
+        obj.mcu_trigger.check_wiring()
+        self.assertNotIn(("set", THRESH_ACT, 1), sensor.log)        # the chip's output was never raised
+        self.assert_off(obj, sensor, endstop, "toolhead:gpio21 reads high while the chip's interrupt is off")
+
+    def test_pin_that_does_not_come_down_again(self):
+        obj, sensor, endstop, main = self.unchecked(sticky=True)
+        obj.mcu_trigger.check_wiring()
+        self.assert_off(obj, sensor, endstop,
+                        "toolhead:gpio21 stays high after the chip's interrupt was cleared")
+
+    def test_a_chip_that_is_not_measuring_yet_is_checked_at_the_next_move(self):
+        obj, sensor, endstop, main = self.unchecked()
+        sensor.registers[POWER] = 0x00
+        obj.mcu_trigger.check_wiring()
+        self.assertEqual(sensor.log, [("read", POWER)])
+        self.assertIsNone(obj.mcu_trigger.wired)
+        obj._notice.assert_not_called()
+        attempt = armed(obj, sensor, endstop)
+        self.assertIsNone(attempt.mcu_trigger)
+        self.assertEqual(attempt.mcu_trigger_skipped, "the pin has not been checked against the chip yet")
+        self.assertEqual(sensor.log, [("read", POWER)])
+        obj.disarm()
+        sensor.registers[POWER] = 0x08
+        obj.mcu_trigger.check_wiring()
+        self.assertIs(obj.mcu_trigger.wired, True)
+
+    def test_a_check_that_cannot_run_never_fails_a_home(self):
+        obj, sensor, endstop, main = self.unchecked()
+        sensor.failing = THRESH_ACT
+        obj.mcu_trigger.check_wiring()                              # does not raise
+        self.assert_off(obj, sensor, endstop, "the wiring check could not run (Failed to set ADXL345"
+                                              " register [0x24])")
+        obj, sensor, endstop, main = self.unchecked()
+        obj.mcu_trigger.query_cmd = types.SimpleNamespace(send=mock.Mock(side_effect=CommandError("lost")))
+        obj.mcu_trigger.check_wiring()
+        self.assertIn("the wiring check could not run (lost)", obj.mcu_trigger.stopped)
+
+    def test_every_homing_reference_asks_for_it_before_anything_else(self):
+        obj, sensor, endstop, main = self.unchecked()
+        order = []
+        obj.mcu_trigger.check_wiring = lambda: order.append("wiring")
+        obj.stall_guard.enter = mock.Mock(side_effect=lambda: order.append("reference") or 1 / 0)
+        obj.session_axes = {"x": object()}
+        with self.assertRaises(ZeroDivisionError):
+            obj._prepare_reference()
+        self.assertEqual(order, ["wiring", "reference"])
+        # Without the option there is nothing to check.
+        plain, _sensor = fast.make()
+        self.assertIsNone(plain.mcu_trigger.check_wiring())
+
+
 class ArmTest(unittest.TestCase):
     def test_programs_the_chip_at_rest_then_watches_the_pin(self):
         obj, sensor, endstop, main = make()
@@ -232,6 +398,7 @@ class ArmTest(unittest.TestCase):
     def test_follows_the_drivers_axis_and_the_boards_output(self):
         g = fast.SCALE
         sensor = Chip(axes_map=[(1, -g), (0, g), (2, g)])       # the detector's X is the chip's -Y
+        sensor.wire = "int2"
         obj, sensor, endstop, main = make({"interrupt_output": "int2"}, sensor=sensor)
         armed(obj, sensor, endstop)
         self.assertEqual(writes(sensor), [("set", ENABLE, 0x00), ("set", THRESH_ACT, 126),

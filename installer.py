@@ -30,6 +30,24 @@ SAVE_MARKER = "#*# <---------------------- SAVE_CONFIG ---------------------->"
 MANAGED = "accel_homing.cfg"
 SECTION = re.compile(r"^\s*\[([^]]+)\]\s*(?:[#;].*)?$")
 OPTION = re.compile(r"^(\s*)([\w]+)(\s*[:=]\s*)(.*?)(\r?\n)?$")
+# Boards that connect an interrupt output of their ADXL345 to their own MCU,
+# told by the pins of their [adxl345] section (lower case): name, the pins
+# and bus that must match, the MCU pin and the chip output for interrupt_pin.
+INTERRUPT_BOARDS = (
+    ("Mellow Fly SB2040", {"cs_pin": "gpio1", "spi_software_sclk_pin": "gpio0",
+                           "spi_software_mosi_pin": "gpio3", "spi_software_miso_pin": "gpio2"},
+     "gpio21", "int1"),
+    ("LDO Nitehawk-SB", {"cs_pin": "gpio21", "spi_software_sclk_pin": "gpio18",
+                         "spi_software_mosi_pin": "gpio20", "spi_software_miso_pin": "gpio19"},
+     "gpio27", "int1"),
+    ("Mellow Fly SHT36 V2", {"cs_pin": "pa9", "spi_bus": "spi2"}, "PA10", "int1"),
+    ("Mellow Fly SHT36 V2", {"cs_pin": "pa9", "spi_software_sclk_pin": "pb13",
+                             "spi_software_mosi_pin": "pb15", "spi_software_miso_pin": "pb14"},
+     "PA10", "int1"),
+    ("Cartographer V4", {"cs_pin": "pa0", "spi_bus": "spi1"}, "PA1", "int2"),
+)
+PROBE_SECTIONS = ("cartographer", "scanner")    # a Cartographer board is only taken as one beside these
+PIN_VALUE = re.compile(r"^[\^~!\s]*(?:([^:\s]+)\s*:\s*)?(\S+)$")
 LEGACY_REFERENCE = re.compile(r"\b(?:beacon_accel_homing|beacon_accel_homing_status|set_beacon_accel_homing)\b|\bbeacon_accel\s*:", re.I)
 SERVICE_NAME = re.compile(r"[A-Za-z0-9_:][A-Za-z0-9_.:@\\-]*\.service\Z")
 SERVICE_PROPERTIES = ("Id", "LoadState", "ActiveState", "SubState", "MainPID", "InvocationID",
@@ -431,6 +449,91 @@ def choose_sensor(graph, selected=None, existing=None):
     return read_only_section_name(graph.sections[configured[0]], sensor_only=True) or graph.one(configured[0]).name
 
 
+def split_pin(value):
+    """(MCU name as written or None, pin in lower case) of a config pin value."""
+    match = PIN_VALUE.match(value or "")
+    return (match.group(1), match.group(2).lower()) if match else (None, None)
+
+
+def recognize_interrupt(graph, sensor):
+    """(board, interrupt_pin, interrupt_output) when [sensor] has the pins of a known board."""
+    sections = graph.sections.get(sensor.lower(), [])
+
+    def option(name):
+        values = {section.get(name) for section in sections} - {None}
+        return values.pop() if len(values) == 1 else None
+    mcu, _cs = split_pin(option("cs_pin"))
+    if mcu is None:
+        return None
+    for board, pins, target, output in INTERRUPT_BOARDS:
+        for name, wanted in pins.items():
+            if name.endswith("_pin"):
+                if split_pin(option(name)) != (mcu, wanted):
+                    break
+            elif (option(name) or "").strip().lower() != wanted:
+                break
+        else:
+            if board.startswith("Cartographer") and not any(
+                    (probe.get("mcu") or probe.name).strip() == mcu
+                    for name in PROBE_SECTIONS for probe in graph.sections.get(name, [])):
+                continue
+            return board, "%s:%s" % (mcu, target), output
+    return None
+
+
+def pin_in_use(graph, pin):
+    """The config file that already mentions MCU:PIN, or an alias for that pin, if any."""
+    mcu, name = pin.split(":")
+    direct = re.compile(r"(?<![\w.])%s\s*:\s*%s(?!\w)" % (re.escape(mcu), re.escape(name)), re.I)
+    alias = re.compile(r"=\s*<?\s*%s(?!\w)" % re.escape(name), re.I)
+    for document in graph.documents.values():
+        aliases = False
+        for line in document.lines[:document.active_end]:
+            head = SECTION.match(line)
+            if head:
+                aliases = head.group(1).strip().lower().startswith("board_pins")
+            text = re.split(r"[#;]", line, maxsplit=1)[0]
+            if direct.search(text) or (aliases and alias.search(text)):
+                return document.path
+    return None
+
+
+def plan_interrupt_pin(graph, sensor, family, existing, args):
+    """Options and messages that let a recognised board's ADXL345 stop homing itself.
+
+    Never an error: anything unclear leaves the options out, and the plugin
+    then homes through the host as before.
+    """
+    if family != "adxl345" or getattr(args, "no_interrupt_pin", False):
+        return {}, []
+    try:
+        if existing is not None and (any(
+                existing.get(name) is not None for name in ("interrupt_pin", "interrupt_output", "mcu_trigger"))
+                or any(re.match(r"^\s*[#;]\s*interrupt_pin\s*[:=]", existing.document.lines[index])
+                       for index in range(existing.start + 1, existing.end))):
+            return {}, []       # the operator has decided this already
+        found = recognize_interrupt(graph, sensor)
+        if found is None:
+            return {}, []
+        board, pin, output = found
+        rates = {section.get("rate") for section in graph.sections[sensor.lower()]} - {None}
+        used = pin_in_use(graph, pin)
+    except InstallError:
+        return {}, []
+    if rates - {"3200"}:
+        return {}, ["Recognised %s by the pins of [%s], but interrupt_pin needs its default rate: 3200. "
+                    "Left off." % (board, sensor)]
+    if used is not None:
+        return {}, ["Recognised %s by the pins of [%s], but %s is already used in %s. interrupt_pin left off."
+                    % (board, sensor, pin, used)]
+    return ({"interrupt_pin": pin, "interrupt_output": output},
+            ["Recognised %s by the pins of [%s]: set interrupt_pin %s and interrupt_output %s in the plugin "
+             "section. The ADXL345's interrupt output then stops homing moves itself (experimental; see "
+             "docs/advanced/interrupt-pin.md). The plugin checks that the pin follows the chip "
+             "before it uses it, and homes through the host if it does not. To leave it off, comment the "
+             "interrupt_pin line out or install with --no-interrupt-pin." % (board, sensor, pin, output)])
+
+
 def validate_generic_names(graph, existing):
     """Only the known plugin header and X/Y endstop aliases can be renamed."""
     recognized = set()
@@ -739,6 +842,9 @@ def make_plan(source, selected, args):
         messages.append("Moved stepper min_home_dist into [accel_homing] as %s (accel_homing confirms every home; its back-off is at least this)."
                         % ", ".join("%s=%s" % item for item in migrated.items()))
     plugin_options = dict(overrides, **migrated)
+    interrupt, notes = plan_interrupt_pin(graph, sensor, family, existing, args)
+    plugin_options.update(interrupt)
+    messages.extend(notes)
     appended = []
     if existing:
         existing.replace("accel_chip", sensor)
@@ -1447,6 +1553,8 @@ def arguments(argv=None):
     parser.add_argument("--no-update-manager", action="store_true", help="install without managed git source/Moonraker registration (offline/development opt-out)")
     parser.add_argument("--moonraker-config", help="select the actual Moonraker config; must match this Klippy API socket")
     parser.add_argument("--accel-chip", help="full configured section, e.g. 'adxl345 toolhead'")
+    parser.add_argument("--no-interrupt-pin", action="store_true",
+                        help="do not set interrupt_pin when the ADXL345 is on a recognised board")
     parser.add_argument("--generic-names", action="store_true",
                         help="rename a legacy plugin section and both X/Y pin aliases to generic names; refuse legacy macro/object/command references")
     parser.add_argument("--axes", default="x,y", help="x,y (default), x or y")
