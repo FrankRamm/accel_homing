@@ -408,6 +408,31 @@ Lost steps also make a [confirmation touch](configuration.md#confirmation-touch)
 travel longer than its back-off. Its window allows for the push of the touch
 before it, up to 1.5 mm more.
 
+**What you see:** `accel_homing: <AXIS> travelled ... mm further to the stop
+than its position said ... N x 4 full steps of a motor is ... mm on this
+axis`.
+
+A home that starts from a known position should travel the distance that
+position gives: a confirmation touch, or G28 on an axis that is still homed.
+A motor that loses steps ends up whole electrical cycles away, 4 full steps
+each. That is 0.8 mm with a 1.8° motor and a 20-tooth GT2 pulley, and half of
+it per motor on CoreXY. When the travel is off by one to three of those,
+within a fifth of one, the plugin says so. Nothing else changes: the home is
+taken from its own trigger.
+
+- On a confirmation touch, the touch before it lost them while it pushed
+  into the stop. The last touch of a G28 pushes the same way, and nothing
+  measures that one until the next home of the still-homed axis. Reduce the
+  push as in the checks above.
+- On a G28 of an axis that was still homed, they were lost since the last
+  home: in its last push, or while printing.
+- A trigger that came that much early looks the same, so the notice says
+  `probably`.
+
+`lost_steps` of each such home has the difference, the period and the count.
+The check reads `microsteps` of the axis steppers and stays silent for a
+period under 0.3 mm, which chance matches too often.
+
 To see whether the position belief was wrong before the home, compare these
 fields of the first pass. They are diagnostic only.
 

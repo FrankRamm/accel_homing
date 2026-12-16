@@ -298,6 +298,22 @@ before the start of the move. `onset_time`, `onset_sample`, `onset_time_s`
 and everything derived from them stay at the sample; `trigger_lead_ms` is
 the difference. An experimental profile returns its decision time unchanged.
 
+## Lost-step check
+
+`_handle_move_end` compares the trigger travel of a first pass that reported
+an impact with `believed_distance_to_stop_mm`, which exists when the axis was
+homed as the session began. The period is the travel of the axis when one
+motor of the kinematics is moved alone by 4 full steps (`microsteps` from the
+config times its step distance, through `calc_position`): the motor's own
+distance on a cartesian axis, half of it on CoreXY. A difference of at least
+0.2 mm that lies within 0.2 periods of one, two or three periods is a match,
+for a period of at least 0.3 mm. A shorter travel does not count during a
+confirmation touch, where it is a trigger that came late or early.
+
+The record gets `lost_steps` with `difference_mm`, `period_mm` and `periods`
+(empty without a match). A match prints one console line and adds `N x 4 full
+steps off its start position` to the status line. The home is not changed.
+
 ## Calibration qualification and saving
 
 Current simple calibration uses the selected sensor's explicit map, or learns

@@ -72,6 +72,10 @@ CONFIRM_LENGTHEN_TIME = 0.030  # s of travel added when a confirmation touch was
 CONFIRM_LENGTHEN_STEPS = 5     # times an axis may add that until restart
 SECOND_TOUCH_TOLERANCE = 1.5   # mm, a second or confirmation touch against its known distance
 POST_TRIGGER_NOTICE_MM = 1.0   # mm commanded into the stop after the trigger sample
+LOST_STEP_MIN_MM = 0.2         # mm a home is off its believed distance before lost steps are considered
+LOST_STEP_GRID = 0.2           # share of 4 full steps that distance may be off a multiple of them
+LOST_STEP_MIN_PERIOD = 0.3     # mm; a finer step grid is matched by chance too often
+LOST_STEP_MAX_PERIODS = 3      # periods; beyond that the match says nothing
 CRUISE_SETTLE = 0.25       # s after the acceleration ramp before a cruise threshold applies
 CRUISE_PEAK_EXCLUSION = 0.020  # s before the trigger batch left out of the cruise peak
 CRUISE_PEAK_QUEUE = 64     # batches held back from the cruise peak; older ones are counted early
@@ -248,6 +252,22 @@ def crossing_fraction(before, level, limit):
     return (level - limit) / (level - before)
 
 
+def lost_step_periods(difference, period):
+    """Whole 4-full-step periods in a travel difference, or None if it does not look like them.
+
+    One to LOST_STEP_MAX_PERIODS of them: a larger difference lands near some
+    multiple by chance, and is a trigger away from the stop more often.
+    """
+    if (period is None or type(difference) not in (int, float) or not math.isfinite(difference)
+            or period < LOST_STEP_MIN_PERIOD or abs(difference) < LOST_STEP_MIN_MM):
+        return None
+    periods = int(round(abs(difference) / period))
+    if (not 1 <= periods <= LOST_STEP_MAX_PERIODS
+            or abs(abs(difference) - periods * period) > LOST_STEP_GRID * period):
+        return None
+    return periods
+
+
 def axis_values(data, index):
     """Raw samples of one sensor axis of a Beacon batch, without a Python loop."""
     if isinstance(data, tuple):
@@ -362,7 +382,7 @@ def describe(r):
                    " (range reached; true peak may be higher)" if r.get("amplitude_limited") else "")
     post = r.get("post_trigger_mm")
     request = r.get("stop_request_after_onset_ms")
-    return ("%s pass %d: %s, onset %s g, peak %s g%s, noise +%.1f/-%.1f g, travel %s mm%s%s%s%s%s%s%s%s"
+    return ("%s pass %d: %s, onset %s g, peak %s g%s, noise +%.1f/-%.1f g, travel %s mm%s%s%s%s%s%s%s%s%s"
             % (r["axis"].upper(), r["pass"], r["result"], r["onset_g"], r["impact_peak_g"],
                uncertainty,
                r["noise_pos_g"], r["noise_neg_g"], r.get("travel_mm"),
@@ -373,6 +393,8 @@ def describe(r):
                ", fast stop" if (r.get("fast_stop") or {}).get("requested") else "",
                "" if (r.get("push_limit") or {}).get("min_headroom_ms") is None else
                ", push limit headroom %.1f ms" % r["push_limit"]["min_headroom_ms"],
+               "" if not (r.get("lost_steps") or {}).get("periods") else
+               ", %d x 4 full steps off its start position" % r["lost_steps"]["periods"],
                ", origin kept" if r.get("kept_origin") else "",
                ", stop confirmed by a second touch" if r.get("stop_confirmed") else ""))
 
@@ -2387,6 +2409,7 @@ class BeaconAccelHoming:
             None if believed is None or travel is None or not math.isfinite(travel)
             else round(believed - abs(travel), 3))
         record["steady_before_trigger"] = self._steady_before_trigger(attempt, record)
+        record["lost_steps"] = self._lost_step_check(attempt, record, travel)
         self.last_pass = attempt
         if attempt.pass_no == 1:
             self.first_pass = attempt
@@ -2424,6 +2447,63 @@ class BeaconAccelHoming:
                     " of about %.1f mm. The trigger was not at the stop, homing stopped"
                     % (attempt.axis.upper(), travel,
                        min(dists) if travel < min(dists) else max(dists)))
+
+    def _lost_step_period(self, axis):
+        """Travel of this axis when one of its motors is off by 4 full steps, or None."""
+        try:
+            kin = self.toolhead.get_kinematics()
+            settings = self.printer.lookup_object("configfile").get_status(
+                self.reactor.monotonic())["settings"]
+            steppers = kin.get_steppers()
+            rest = {stepper.get_name(): 0.0 for stepper in steppers}
+            origin = kin.calc_position(rest)[AXES[axis]]
+            shifts = []
+            for stepper in steppers:
+                microsteps = settings[stepper.get_name().lower()]["microsteps"]
+                moved = dict(rest)
+                moved[stepper.get_name()] = 4.0 * microsteps * stepper.get_step_dist()
+                shift = abs(kin.calc_position(moved)[AXES[axis]] - origin)
+                if math.isfinite(shift) and shift > 1e-9:
+                    shifts.append(shift)
+            return min(shifts) if shifts else None
+        except Exception:
+            return None
+
+    def _lost_step_check(self, attempt, record, travel):
+        """Compare a home that began at a known position with the motors' step grid.
+
+        A motor that loses steps ends up whole electrical cycles away, 4 full
+        steps each. A home whose travel differs from the distance its start
+        position gave by one to three of them says so on the console.
+        Diagnostic only: nothing about the home changes.
+        """
+        believed = record.get("believed_distance_to_stop_mm")
+        if (attempt.pass_no != 1 or record.get("result") != "impact" or travel is None
+                or type(believed) not in (int, float) or not math.isfinite(believed)
+                or believed <= 0.0 or not math.isfinite(travel)):
+            return None
+        difference = abs(travel) - believed
+        period = self._lost_step_period(attempt.axis)
+        periods = lost_step_periods(difference, period)
+        context = self.ordinary_home
+        if periods is not None and difference < 0.0 and context is not None and context.get("verifying"):
+            # A touch that stops short of the one before it is a trigger that
+            # came late or early; the confirmation judges that.
+            periods = None
+        result = {"difference_mm": round(difference, 3),
+                  "period_mm": None if period is None else round(period, 4), "periods": periods}
+        if periods is not None:
+            self._notice(
+                "accel_homing: %s travelled %.2f mm %s to the stop than its position said (%.2f mm"
+                " instead of %.2f mm). %d x 4 full steps of a motor is %.2f mm on this axis: steps"
+                " were probably lost since that position was set%s. This home is taken from its own"
+                " trigger. See 'The axis loses position or skips steps after homing' in the"
+                " troubleshooting guide"
+                % (attempt.axis.upper(), abs(difference), "further" if difference > 0.0 else "less",
+                   abs(travel), believed, periods, periods * period,
+                   ", most likely while the home before pushed into the stop"
+                   if difference > 0.0 else ""))
+        return result
 
     def _travel(self, positions, axis, halt=False):
         """Signed distance moved along the homing axis until the trigger (or the
