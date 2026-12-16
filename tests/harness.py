@@ -170,6 +170,12 @@ class FakeConfig:
     def getint(self, name, default=None, minval=None, maxval=None):
         return self._number(int, name, default, minval, maxval)
 
+    def getboolean(self, name, default=None):
+        value = self.options.get(name, default)
+        if isinstance(value, str):
+            return value.strip().lower() in ("1", "true", "yes", "on")
+        return bool(value)
+
 
 class BareToolhead:
     """A toolhead with no way to change the acceleration."""

@@ -161,6 +161,49 @@ Receipt silence, future/invalid/nonmonotonic timestamps, rate/error/range faults
 the full-move deadline are not relaxed to admit a requested speed. Finite input
 and finite derived raw trigger limits/deadlines are required.
 
+## Fast stop
+
+Klipper's bulk accelerometer drivers queue each `sensor_bulk_data` block in
+the serial reader thread and decode the queue on a reactor timer, after a
+blocking status query to the sensor MCU. The plugin shortens that timer to
+`stream_interval` (5 ms), so a contact sample waits up to one interval, plus
+that query, before the detector sees it.
+
+With `fast_stop` the plugin registers its own handler in front of the
+driver's queue for the duration of a homing stream. The handler passes every
+block on unchanged, also when its own code fails. While a move is armed it
+decodes the block with the driver's own converter (through a view object, so
+the driver's error counter is not touched) and repeats the armed detector's
+comparison: `(value / 9806.65 / 0.001 - baseline)^2 >= limit^2` for a mapped
+axis, `abs(value / 9806.65 / 0.001 - baseline) > limit` for the legacy
+selected axis. The limit is read from the armed move, so a cruise threshold
+applies once the batch detector has switched to it. Sample times come from a
+snapshot of the driver's clock translation taken at the previous batch;
+samples in the first millisecond after arm are left to the batch detector.
+
+A match sends `trsync_trigger` on the dedicated stop queue and nothing else.
+The batch detector keeps processing the same samples: it records the onset,
+returns the trigger time and raises every fault. `home_wait` waits for it, at
+most 100 ms, before the move is disarmed. One stop command is sent per move.
+
+Each axis starts in shadow mode after a restart: the raw decision is recorded
+and nothing is sent. It goes live once a raw decision is within half a sample
+period before, and at most 10 ms after, the batch onset of an impact. Any
+other outcome switches that axis off until restart, with a console line: a raw
+decision earlier or much later than the batch onset, an impact the raw path
+missed, a raw decision without a batch impact, or a live stop the batch
+detector did not reach in time (that home fails with `raw_stop_unconfirmed`).
+A data fault after a live stop fails the home with that fault and changes
+nothing else. The record of every home has `fast_stop` with the mode, whether
+it decided and requested, and `after_onset_ms`.
+
+It is not used with the notch filter, gentle homing, the XYZ magnitude
+detector, TROUBLESHOOT, EXPERIMENT or Beta, which time or filter the batch
+path, nor with the legacy `api_dump` adapter. Native Beacon already detects in
+its serial reader thread. The delay that remains is the sensor MCU filling a
+block (10 samples for an ADXL345, 8 for the other drivers), the link, and the
+stop command.
+
 ## Calibration qualification and saving
 
 Current simple calibration uses the selected sensor's explicit map, or learns

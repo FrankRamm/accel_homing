@@ -28,7 +28,7 @@ modules' test cases. These POSIX shell commands also work in WSL:
 # Sensor motion proof, sample timing and stream guards.
 PYTHONPATH=tests python3 -B -m unittest -v \
   test_backends test_motion_policy test_sample_age70 test_sample_age_removal \
-  test_warmup_timing test_trigger
+  test_warmup_timing test_trigger test_fast_stop
 
 # Workflow return, cancellation and Beta capture/current contracts.
 PYTHONPATH=tests python3 -B -m unittest -v \

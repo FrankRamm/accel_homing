@@ -50,8 +50,8 @@ This plugin deliberately drives printer axes into their mechanical stops.
 - `accel_homing_*.py` — one concern each: `backends` (sensor adapters),
   `workflows` (supervised calibration), `axes` (axis identification),
   `model` / `config` (saved models and thresholds), `filter` / `auto_notch`
-  / `auto` (notch filter), `charts`, `troubleshoot`, `experiment`, `updater`
-  (Moonraker updates).
+  / `auto` (notch filter), `stop` (how soon the stop request leaves the host),
+  `charts`, `troubleshoot`, `experiment`, `updater` (Moonraker updates).
 - `install.sh`, `installer.py`, `bootstrap.*`, `uninstall*` — installation.
 - `tests/harness.py` — shared fake printer and sensor fixtures; reuse them
   in new tests.

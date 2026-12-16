@@ -1975,7 +1975,8 @@ def write_debug_context(directory, printer, details=None, *, host_transport_end=
         for filename in ("accel_homing_workflows.py", "beacon_accel_homing.py", "accel_homing_backends.py",
                          "accel_homing_auto.py", "accel_homing_auto_notch.py", "accel_homing_filter.py",
                          "accel_homing_troubleshoot.py", "accel_homing_experiment.py", "accel_homing_axes.py",
-                         "accel_homing_config.py", "accel_homing_model.py", "accel_homing_charts.py"):
+                         "accel_homing_config.py", "accel_homing_model.py", "accel_homing_charts.py",
+                         "accel_homing_stop.py"):
             try:
                 fingerprints[filename] = hashlib.sha256((source / filename).read_bytes()).hexdigest()
             except OSError as exc:

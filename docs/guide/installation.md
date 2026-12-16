@@ -161,7 +161,8 @@ Klipper does not start while they remain. With the printer idle:
    `confirm_dist`, `x_confirm_dist`, `y_confirm_dist`,
    `x_back_off_dist`, `y_back_off_dist`, `notch_frequency`, `notch_q`,
    `x_notch_frequency`, `x_notch_q`, `y_notch_frequency`, `y_notch_q`,
-   `cruise_threshold`, `x_cruise_threshold`, `y_cruise_threshold`.
+   `cruise_threshold`, `x_cruise_threshold`, `y_cruise_threshold`,
+   `fast_stop`.
    Keep `back_off_dist` at 20 mm or less.
 2. In the SAVE_CONFIG block, delete every `#*# [accel_homing_model NAME]`
    section that contains `#*# version = 2` (a model saved with a notch filter).
@@ -176,7 +177,8 @@ Klipper does not start while they remain. With the printer idle:
    ```
 
 The links for test-only modules (`accel_homing_filter.py`,
-`accel_homing_auto.py`, `accel_homing_auto_notch.py`) stay in `klippy/extras`
+`accel_homing_auto.py`, `accel_homing_auto_notch.py`, `accel_homing_stop.py`)
+stay in `klippy/extras`
 and point to files the stable checkout does not have. Klipper does not load
 them; you can delete them.
 

@@ -417,6 +417,28 @@ fields of the first pass. They are diagnostic only.
 `start_position_mm` and `expected_travel_mm` keep their old meaning: the
 forced start position Klipper uses during homing, not the real one.
 
+### Fast stop switched off
+
+**What you see:** `accel_homing: <AXIS> fast stop switched off until Klipper
+restarts: ...`, once, after a home.
+
+The [fast stop](configuration.md#fast-stop) compares itself with the normal
+detector on every impact. Here they disagreed: the raw path picked another
+sample, missed the impact, or decided where the normal detector found none.
+That home is unaffected when the message appears after the first impact since
+start (nothing was sent early). The axis homes on the normal timer path until
+Klipper restarts. Please report it with the sensor, the board it is on and the
+Klipper or Kalico version; `fast_stop: False` turns the check off.
+
+**What you see:** homing stops with `the batch detector found no impact where
+the fast stop requested one`.
+
+The fast stop had already been verified on this axis and stopped the move, but
+the normal detector did not find an impact in the data that followed within
+100 ms. The home is rejected, Klipper switches the motors off, and the fast
+stop stays off for that axis until restart. Home again; report it as above if
+it repeats.
+
 ### Automatic mapping interruption
 
 **What you see:** calibration stops during the first gentle strokes and names the

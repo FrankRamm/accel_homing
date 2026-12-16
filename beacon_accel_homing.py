@@ -107,6 +107,7 @@ FAILURES = {
     "filter_rate": "accelerometer sample rate changed or is invalid for the notch filter",
     "no_motion": "toolhead motion was not verified before the startup deadline",
     "proof_overflow": "native startup motion-proof history exceeded its bounded capacity",
+    "raw_stop_unconfirmed": "the batch detector found no impact where the fast stop requested one",
 }
 
 
@@ -346,7 +347,7 @@ def describe(r):
                    " (range reached; true peak may be higher)" if r.get("amplitude_limited") else "")
     post = r.get("post_trigger_mm")
     request = r.get("stop_request_after_onset_ms")
-    return ("%s pass %d: %s, onset %s g, peak %s g%s, noise +%.1f/-%.1f g, travel %s mm%s%s%s%s%s%s"
+    return ("%s pass %d: %s, onset %s g, peak %s g%s, noise +%.1f/-%.1f g, travel %s mm%s%s%s%s%s%s%s"
             % (r["axis"].upper(), r["pass"], r["result"], r["onset_g"], r["impact_peak_g"],
                uncertainty,
                r["noise_pos_g"], r["noise_neg_g"], r.get("travel_mm"),
@@ -354,6 +355,7 @@ def describe(r):
                "" if r.get("cruise_peak_g") is None else ", cruise peak %s g" % r["cruise_peak_g"],
                "" if post is None else ", post-trigger %.3f mm" % post,
                "" if request is None else ", stop request %.1f ms after onset" % request,
+               ", fast stop" if (r.get("fast_stop") or {}).get("requested") else "",
                ", origin kept" if r.get("kept_origin") else "",
                ", stop confirmed by a second touch" if r.get("stop_confirmed") else ""))
 
@@ -528,6 +530,9 @@ class Attempt:
         self.proof_first_sample_time = self.proof_sample_time = None
         self.proof_method = None
         self.request_time = None
+        self.stop_sent = False      # the stop command of this move has left the host
+        self.raw_stop = None        # accel_homing_stop state when the fast stop may act
+        self.raw_stop_skipped = None
         self.sample_dt = 0.0
         self.first_clock = self.last_end_clock = None
         self.auto_direction = 0     # impact direction found from the travel
@@ -595,6 +600,11 @@ class BeaconAccelEndstop:
     def home_wait(self, home_end_time):
         try:
             self._dispatch.wait_end(home_end_time)
+            # A fast stop only asked the steppers to stop. The batch detector
+            # must still reach that sample before the move is disarmed.
+            await_early_stop = getattr(self._owner, "await_early_stop", None)
+            if await_early_stop is not None:
+                await_early_stop()
         finally:
             attempt = self._owner.disarm()
         result = self._dispatch.stop()
@@ -2548,6 +2558,8 @@ class BeaconAccelHoming:
         if attempt.capture_sensor_context is None:
             attempt.capture_sensor_context = json.loads(json.dumps(self.noise_sensor_context(), allow_nan=False))
         self._configure_experimental(attempt)
+        if self.backend is not None:
+            self.backend.raw_stop.prepare(attempt)
         attempt.last_data = self.last_activity = self.reactor.monotonic()
         with self.lock:
             self.tail = None
@@ -2874,6 +2886,10 @@ class BeaconAccelHoming:
                     return
                 attempt.done = True
                 attempt.reason = reason
+                if attempt.stop_sent:
+                    # The fast stop already requested it; keep its request time.
+                    return
+                attempt.stop_sent = True
                 if getattr(self, "troubleshoot", None) is None:
                     attempt.endstop.trigger(code)
                 else:
@@ -2893,6 +2909,30 @@ class BeaconAccelHoming:
         finally:
             if diagnostic is not None:
                 self._troubleshoot_stop(attempt, reason, code, *diagnostic)
+
+    def request_stop_early(self, attempt):
+        """Send the stop of an armed move without ending its detection.
+
+        The batch detector keeps running on the same samples: it still has to
+        find the onset, and still raises every data fault. Serial thread."""
+        with self.lock:
+            if attempt.done or attempt is not self.attempt or attempt.stop_sent:
+                return False
+            attempt.stop_sent = True
+            attempt.endstop.trigger(mcu.MCU_trsync.REASON_ENDSTOP_HIT)
+        try:
+            attempt.request_time = self.main_mcu.estimated_print_time(self.reactor.monotonic())
+        except Exception:
+            attempt.request_time = None
+        return True
+
+    def await_early_stop(self):
+        attempt = self.attempt
+        if attempt is not None and self.backend is not None:
+            self.backend.raw_stop.await_validation(attempt)
+
+    def fail_unconfirmed_stop(self, attempt):
+        self._fire(attempt, "raw_stop_unconfirmed", mcu.MCU_trsync.REASON_HOST_REQUEST)
 
     def _troubleshoot_now(self):
         try:
@@ -4914,6 +4954,8 @@ class BeaconAccelHoming:
                                             if request_after_onset is not None
                                             and math.isfinite(request_after_onset) else None),
         }
+        if self.backend is not None:
+            result["fast_stop"] = self.backend.raw_stop.conclude(attempt, recorded_onset)
         if attempt.signal_quality is not None:
             result.update(attempt.signal_quality.summary())
         if attempt.experimental is not None:
@@ -5000,6 +5042,7 @@ class BeaconAccelHoming:
             "min_home_dist": dict(self.min_home_dist),
             "confirm_dist": dict(self.confirm_dist),
             "cruise_suspended": sorted(self.cruise_suspended),
+            "fast_stop": None if self.backend is None else self.backend.raw_stop.get_status(),
             "homing": self.homing_active,
             "baseline": (None if self.baseline_status is None else
                          {key: dict(value) if isinstance(value, dict) else value
@@ -5052,6 +5095,11 @@ class BeaconAccelHoming:
               " within %.12g mm; 0 disables)" % SECOND_TOUCH_TOLERANCE)
         gcmd.respond_info("accel_homing: cruise threshold " + ", ".join(
             "%s %s" % (axis.upper(), self._describe_cruise_threshold(axis)) for axis in sorted(AXES)))
+        if self.backend is not None:
+            gcmd.respond_info("accel_homing: fast stop " + ", ".join(
+                "%s %s" % (axis.upper(), self.backend.raw_stop.describe(axis)) for axis in sorted(AXES))
+                + " (the stop request is sent as raw sensor blocks arrive; the batch detector"
+                  " still decides the home)")
         gcmd.respond_info("accel_homing: baseline policy: legacy ordinary homing requires quiet XYZ;"
                           " mapped-axis calibration and saved models require a post-settle"
                           " %.2f ms / %d sample reference without a quiet-range limit;"

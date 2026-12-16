@@ -56,6 +56,10 @@ def load_filter_module():
     return load_companion_module("accel_homing_filter")
 
 
+def load_stop_module():
+    return load_companion_module("accel_homing_stop")
+
+
 GRAVITY = 9806.65
 CLOCK_FREQ = 1000000.0
 GENTLE_MAX_SPEED = 40.0  # mm/s, selected rail's first approach
@@ -225,6 +229,9 @@ class ConfiguredAccelBackend:
         if not hasattr(self.helper, self.interval_attr):
             raise config.error("accel_homing: %s cannot request a shorter reporting"
                                " interval; unsupported driver API" % self.name)
+        # Absent means on; the option only exists to switch the fast stop off.
+        fast_stop = config.get("fast_stop", None) is None or config.getboolean("fast_stop")
+        self.raw_stop = load_stop_module().RawStop(owner, self, fast_stop)
         self.active = False
         self.generation = 0
         self.saved_interval = self.applied_interval = None
@@ -303,6 +310,7 @@ class ConfiguredAccelBackend:
             if timer is not None:
                 self.owner.reactor.update_timer(
                     timer, self.owner.reactor.monotonic() + self.applied_interval)
+            self.raw_stop.start()
         except Exception:
             self.stop()
             raise
@@ -310,6 +318,7 @@ class ConfiguredAccelBackend:
     def stop(self):
         self.active = False
         self.generation += 1
+        self.raw_stop.stop()
         if self.legacy and self.client is not None:
             self.client.closed = True
         # Returning False unregisters only our client on the next callback.
@@ -376,6 +385,8 @@ class ConfiguredAccelBackend:
             pass
 
     def _receive(self, message, trace=None):
+        # The driver has just refreshed its sample clock for this batch.
+        self.raw_stop.note_batch()
         attempt = self.owner.attempt
         if (attempt is not None and attempt.axis_mapping is not None
                 and self.axes_map_snapshot() != attempt.driver_axes_map):

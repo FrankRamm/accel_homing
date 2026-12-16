@@ -348,6 +348,41 @@ switches the cruise threshold off until Klipper restarts, with a console line;
 does not catch a false trigger that happens after its distance. Check several
 homes after setting a manual value.
 
+## Stop delay (dev)
+
+The plugin detects contact on the host, so the motor keeps pushing into the
+stop until the sensor data has arrived, the host has reacted and the stepper
+MCU has stopped. `post_trigger_mm` of every home shows that push; see
+[lost steps](troubleshooting.md#the-axis-loses-position-or-skips-steps-after-homing).
+The options in this section shorten it. None of them changes where a home is.
+
+### Fast stop
+
+For configured batch accelerometers. Beacon already works this way. Klipper's
+accelerometer drivers hand their data to the plugin on a timer, 5 ms apart
+during homing. With `fast_stop` the plugin also looks at each raw sensor block
+the moment it arrives and sends the stop request from there. The normal
+detector then processes the same samples a few milliseconds later, as before:
+it still finds the trigger sample, sets the position and raises every data
+fault.
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `fast_stop` | `True` | Send the stop request from raw sensor blocks. `False` keeps the timer path only. |
+
+It checks itself. After each Klipper start, the first impact of an axis is
+only compared: the raw decision is recorded, nothing is sent early, and that
+home is as slow as before. If it picked the same sample as the normal
+detector, later homes of that axis use it. `ACCEL_HOMING_STATUS` shows `fast
+stop X on` or `checking`, and the status line of a home that used it has
+`fast stop`.
+
+It stays off, with the reason in `ACCEL_HOMING_STATUS`, for the notch filter,
+gentle homing, TROUBLESHOOT, EXPERIMENT and Beta, for a driver without raw
+blocks (old Klipper `api_dump`), and after any
+[disagreement with the normal detector](troubleshooting.md#fast-stop-switched-off)
+until Klipper restarts.
+
 ## Experimental notch filter (dev)
 
 This optional filter removes one vibration frequency from the sensor signal. It is part of the test version. It is optional.
@@ -423,6 +458,7 @@ raw adapter. Known standard driver ranges are listed in
 | `max_sample_age` | `0.070` | Nominal reporting and selected-axis startup-deadline assumption in seconds (0.005–0.070). Existing lower values remain planning inputs. |
 | `min_sample_rate` | `1000` | Minimum delivered/configured rate in Hz; 800–10000. |
 | `sensor_range` | Known driver range | Actual full-scale g range; positive, at most 1000; required for an unknown compatible object. |
+| `fast_stop` | `True` | Send the stop request from raw sensor blocks; see [fast stop](#fast-stop). |
 | `max_report_travel` | Disabled when absent | Optional nominal reporting-distance policy, 0.1–2.0 mm. |
 | `max_startup_travel` | Disabled when absent | Optional nominal startup-request-distance policy, 0.1–5.0 mm. |
 
