@@ -842,7 +842,11 @@ class BeaconSlowMotionProofTests(unittest.TestCase):
                 self.assertEqual(endstop.trigger_log.messages, [])
                 obj._inspect(batch(296, [(counts(-12 * direction), 0, counts(1.0))] * 8))
                 obj.disarm()
-                self.assertEqual(obj.finish(endstop, attempt, HIT), 0.296)
+                # All eight samples are over the threshold: the crossing lies
+                # between the last quiet sample and the first of them.
+                lead = obj.onset_lead(attempt)
+                self.assertTrue(0.0 < lead <= 0.001)
+                self.assertAlmostEqual(obj.finish(endstop, attempt, HIT), 0.296 - lead)
                 self.assertFalse(attempt.record["moving"])
                 self.assertTrue(attempt.record["motion_seen"])
 
@@ -1021,7 +1025,9 @@ class NativeExpandedReferenceTests(unittest.TestCase):
                         self.assertEqual(attempt.reason, "impact")
                         self.assertEqual(endstop.trigger_log.messages, [[HIT]])
                         obj.disarm()
-                        self.assertAlmostEqual(obj.finish(endstop, attempt, HIT), first, places=6)
+                        lead = obj.onset_lead(attempt)
+                        self.assertTrue(0.0 < lead <= 1 / self.rate)
+                        self.assertAlmostEqual(obj.finish(endstop, attempt, HIT), first - lead, places=6)
                         self.assertEqual(attempt.record["result"], "impact")
 
     def test_lower_acceleration_without_reliable_motion_proof_aborts_instead_of_pressed(self):
@@ -1085,7 +1091,9 @@ class NativeExpandedReferenceTests(unittest.TestCase):
                     self.assertEqual(attempt.reason, "impact")
                     self.assertEqual(endstop.trigger_log.messages, [[HIT]])
                     obj.disarm()
-                    self.assertAlmostEqual(obj.finish(endstop, attempt, HIT), first)
+                    lead = obj.onset_lead(attempt)
+                    self.assertTrue(0.0 < lead <= 1 / self.rate)
+                    self.assertAlmostEqual(obj.finish(endstop, attempt, HIT), first - lead)
                     self.assertEqual(attempt.record["result"], "impact")
 
     def test_invalid_expanded_native_frames_cannot_update_motion_peak_or_return_home(self):

@@ -1,6 +1,8 @@
 """Offline synthetic host/config fixtures. Never contact a printer or a service."""
 import base64
+import configparser
 import contextlib
+import glob
 import hashlib
 import io
 import importlib.util
@@ -23,6 +25,28 @@ def load(name):
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def klipper_parse(path, parser=None):
+    """Read a config like Klipper: comments stripped, includes split the buffer."""
+    parser = parser or configparser.RawConfigParser(strict=False)
+    lines = []
+    def flush():
+        if lines:
+            parser.read_string("\n".join(lines), str(path))
+            del lines[:]
+    for line in Path(path).read_text().replace("\r\n", "\n").split("\n"):
+        line = line.split("#", 1)[0]
+        match = configparser.RawConfigParser.SECTCRE.match(line)
+        header = match and match.group("header")
+        if header and header.startswith("include "):
+            flush()
+            for found in sorted(glob.glob(os.path.join(os.path.dirname(str(path)), header[8:].strip()))):
+                klipper_parse(found, parser)
+        else:
+            lines.append(line)
+    flush()
+    return parser
 
 
 installer = load("installer")
@@ -153,6 +177,139 @@ class HostFixture(unittest.TestCase):
                              .replace("endstop_pin: !PA0", "endstop_pin: accel_homing:y")
                              .replace("homing_retract_dist: 3", options))
 
+    def gentle_homing_fixture(self, sensor="adxl345 toolhead", acceleration="5000"):
+        plugin = "\n[accel_homing]\naccel_chip: " + sensor + "\nmax_sample_age: 0.020\n"
+        if acceleration is not None:
+            plugin += "homing_accel: " + acceleration + "\n"
+        self.config.write_bytes((CONFIG.replace("[beacon]", "[" + sensor + "]") + plugin + SAVED).encode())
+        self.axes.write_bytes(AXES.replace("tmc2209_stepper_x:virtual_endstop", "accel_homing:x")
+                             .replace("endstop_pin: !PA0", "endstop_pin: accel_homing:y")
+                             .replace("homing_speed: 150", "homing_speed: 125")
+                             .replace("homing_speed: 35", "homing_speed: 25")
+                             .replace("homing_retract_dist: 5", "homing_retract_dist: 0")
+                             .replace("homing_retract_dist: 3", "homing_retract_dist: 0")
+                             .replace("homing_accel: 1000\n", "")
+                             .replace("min_home_dist: 10", "min_home_dist: 0").encode())
+
+    def test_gentle_homing_caps_installed_rails_and_preserves_hardware_and_saved_models(self):
+        self.gentle_homing_fixture()
+        before = self.config.read_bytes(), self.axes.read_bytes()
+        changes, messages, sensor = self.plan("--gentle-homing")
+        self.assertEqual(sensor, "adxl345 toolhead")
+        axes = changes[self.axes]["data"].decode()
+        self.assertEqual(self.planned_speed(changes, "x"), 40.)
+        self.assertEqual(self.planned_speed(changes, "y"), 25.)
+        for line in ("home_current: 0.6", "diag_pin: ^PB0", "diag0_pin: PB1",
+                     "run_current: 1.2", "min_home_dist: 0", "endstop_pin: accel_homing:x"):
+            self.assertIn("\n" + line + "\n", axes)
+            self.assertNotIn("# " + line, axes)
+        self.assertEqual(axes.count("homing_retract_dist: 0"), 2)
+        main = changes[self.config]["data"].decode()
+        self.assertIn("gentle_homing: True", main)
+        self.assertIn("\nhoming_accel: 1000\n", main)
+        self.assertTrue(main.endswith(SAVED))
+        self.assertIn("Recalibrate all selected axes", "\n".join(messages))
+        self.assertEqual((self.config.read_bytes(), self.axes.read_bytes()), before)
+
+    def test_gentle_homing_caps_never_raise_lower_positive_acceleration(self):
+        for original, expected in ((None, "1000"), ("0", "1000"), ("500", "500"),
+                                   ("1000", "1000"), ("5000", "1000")):
+            with self.subTest(original=original):
+                self.gentle_homing_fixture(acceleration=original)
+                changes, _, _ = self.plan("--gentle-homing")
+                self.assertIn("\nhoming_accel: " + expected + "\n", changes[self.config]["data"].decode())
+
+    def test_gentle_homing_requires_exact_existing_plugin_axis_scope(self):
+        self.gentle_homing_fixture()
+        before = self.config.read_bytes(), self.axes.read_bytes()
+        with self.assertRaisesRegex(installer.InstallError, "all and only existing plugin-owned axes"):
+            self.plan("--gentle-homing", "--axes", "x")
+        self.assertEqual((self.config.read_bytes(), self.axes.read_bytes()), before)
+        self.axes.write_text(self.axes.read_text().replace("endstop_pin: accel_homing:y", "endstop_pin: !PA0"))
+        before_y = self.axes.read_text().split("[stepper_y]", 1)[1]
+        with self.assertRaisesRegex(installer.InstallError, "cannot convert physical endstops"):
+            self.plan("--gentle-homing")
+        changes, _, _ = self.plan("--gentle-homing", "--axes", "x")
+        self.assertEqual(changes[self.axes]["data"].decode().replace("\r\n", "\n").split("[stepper_y]", 1)[1], before_y)
+
+    def test_gentle_homing_rejects_fresh_installs_and_missing_owned_rails(self):
+        with self.assertRaisesRegex(installer.InstallError, "requires an existing"):
+            self.plan("--gentle-homing")
+        self.gentle_homing_fixture()
+        self.axes.write_text(AXES)
+        with self.assertRaisesRegex(installer.InstallError, "cannot convert physical endstops"):
+            self.plan("--gentle-homing")
+
+    def test_gentle_homing_rejects_second_pass_and_rail_acceleration_without_mutation(self):
+        for old, new, message in (
+                ("homing_retract_dist: 0", "homing_retract_dist: 3", "active second pass"),
+                ("min_home_dist: 0", "min_home_dist: 3", "active second pass"),
+                ("min_home_dist: 0", "min_home_dist: 0\nhoming_accel: 5000", "rail homing_accel")):
+            with self.subTest(setting=new):
+                self.gentle_homing_fixture()
+                self.axes.write_text(self.axes.read_text().replace(old, new, 1))
+                before = self.config.read_bytes(), self.axes.read_bytes()
+                with self.assertRaisesRegex(installer.InstallError, message):
+                    self.plan("--gentle-homing")
+                self.assertEqual((self.config.read_bytes(), self.axes.read_bytes()), before)
+
+    def test_gentle_homing_validates_policies_using_both_resulting_caps(self):
+        self.gentle_homing_fixture()
+        changes, _, _ = self.plan("--gentle-homing", "--max-report-travel", "1", "--max-startup-travel", "2.8")
+        self.assertEqual(self.planned_speed(changes, "x"), 40.)
+        before = self.config.read_bytes(), self.axes.read_bytes()
+        with self.assertRaisesRegex(installer.InstallError, "acceleration 1000.*2.72 mm"):
+            self.plan("--gentle-homing", "--max-report-travel", "1", "--max-startup-travel", "2.5")
+        self.assertEqual((self.config.read_bytes(), self.axes.read_bytes()), before)
+
+    def test_gentle_homing_rejects_invalid_configured_motion_values(self):
+        for option, value in (("homing_speed", "nan"), ("homing_speed", "inf"), ("homing_speed", "0"),
+                              ("homing_accel", "nan"), ("homing_accel", "-1")):
+            with self.subTest(option=option, value=value):
+                self.gentle_homing_fixture()
+                path, old = (self.axes, "125") if option == "homing_speed" else (self.config, "5000")
+                path.write_text(path.read_text().replace(option + ": " + old, option + ": " + value))
+                with self.assertRaisesRegex(installer.InstallError, "finite"):
+                    self.plan("--gentle-homing")
+
+    def test_gentle_homing_is_idempotent_for_existing_configuration(self):
+        self.gentle_homing_fixture()
+        changes, _, _ = self.plan("--gentle-homing")
+        for path, change in changes.items():
+            if change["kind"] == "file":
+                path.write_bytes(change["data"])
+        changes, _, _ = self.plan("--gentle-homing")
+        self.assertNotIn(self.config, changes)
+        self.assertNotIn(self.axes, changes)
+
+    def test_gentle_homing_accepts_native_beacon_without_changing_hardware(self):
+        self.gentle_homing_fixture(sensor="beacon")
+        changes, _, sensor = self.plan("--gentle-homing")
+        self.assertEqual(sensor, "beacon")
+        self.assertEqual(self.planned_speed(changes, "x"), 40.)
+        self.assertIn(b"\nhome_current: 0.6\n", changes[self.axes]["data"])
+
+    def test_persisted_gentle_homing_keeps_hardware_and_prevents_implicit_conversion(self):
+        self.gentle_homing_fixture()
+        self.config.write_bytes(self.config.read_bytes().replace(b"[accel_homing]\n", b"[accel_homing]\ngentle_homing: True\n"))
+        changes, _, _ = self.plan()
+        self.assertEqual(self.planned_speed(changes, "x"), 40.)
+        self.assertIn(b"\nhome_current: 0.6\n", changes[self.axes]["data"])
+        with self.assertRaisesRegex(installer.InstallError, "cannot be combined with --homing-speed"):
+            self.plan("--homing-speed", "100")
+        self.axes.write_bytes(self.axes.read_bytes().replace(b"endstop_pin: accel_homing:y", b"endstop_pin: !PA0"))
+        before = self.config.read_bytes(), self.axes.read_bytes()
+        with self.assertRaisesRegex(installer.InstallError, "cannot convert physical endstops"):
+            self.plan()
+        self.assertEqual((self.config.read_bytes(), self.axes.read_bytes()), before)
+        changes, _, _ = self.plan("--axes", "x")
+        self.assertIn(b"\nendstop_pin: !PA0\n", changes[self.axes]["data"])
+
+    def test_gentle_homing_cli_rejects_conflicting_actions(self):
+        for flags in (("--homing-speed", "40"), ("--uninstall",), ("--rollback", "fixture")):
+            with self.subTest(flags=flags), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                installer.arguments(["--gentle-homing", *flags])
+
     def require_symlinks(self):
         link = self.home / "symlink-test"
         try:
@@ -218,6 +375,10 @@ class HostFixture(unittest.TestCase):
         self.assertIn("endstop_pin: accel_homing:y", axes)
         self.assertIn("homing_retract_dist: 0", axes)
         self.assertIn("# diag_pin: ^PB0", axes)
+        self.assertIn("# diag0_pin: PB1", axes)
+        self.assertIn("\nhome_current: 0.6\n", axes)
+        self.assertNotIn("# home_current", axes)
+        self.assertFalse(any("home_current" in message for message in messages))
         self.assertIn("driver_SGTHRS: 50", axes)
         self.assertIn("[tmc2209 stepper_z]\ndiag_pin: PB2", axes)
         self.assertIn("homing_speed: 150", axes)
@@ -228,6 +389,24 @@ class HostFixture(unittest.TestCase):
         created = changes[self.config.parent / installer.MANAGED]["data"].decode()
         self.assertIn("#x_threshold: 8.0\n#y_threshold: 8.0", created)
         self.assertNotRegex(created, r"(?m)^x_threshold:")
+
+    def test_home_current_commented_by_an_earlier_install_is_reported_not_restored(self):
+        self.axes.write_text(AXES.replace("home_current: 0.6", "# home_current: 0.6")
+                             .replace("diag0_pin: PB1", "diag0_pin: PB1\n;home_current = 0.8")
+                             .replace("diag_pin: PB2", "diag_pin: PB2\n# home_current: 0.4"))
+        changes, messages, _ = self.plan()
+        axes = changes[self.axes]["data"].decode()
+        self.assertIn("\n# home_current: 0.6\n", axes)
+        self.assertIn("\n;home_current = 0.8\n", axes)
+        notes = [message for message in messages if "home_current" in message]
+        self.assertEqual(notes, [
+            "[tmc2209 stepper_x] has a commented-out home_current; installers before this version "
+            "commented it out. X homes at run_current until you restore that line by hand.",
+            "[tmc5160 stepper_y] has a commented-out home_current; installers before this version "
+            "commented it out. Y homes at run_current until you restore that line by hand."])
+        self.axes.write_text(AXES.replace("home_current: 0.6", "home_current: 0.6\n# home_current: 0.5"))
+        _, messages, _ = self.plan()
+        self.assertFalse(any("home_current" in message for message in messages))
 
     def test_split_sensor_headers_select_exact_name_without_editing_sensor_options(self):
         fragment = self.config.parent / "sensor-options.cfg"
@@ -368,7 +547,7 @@ class HostFixture(unittest.TestCase):
         self.config.write_text(CONFIG.replace("[beacon]", "[adxl345 toolhead]")
                                .replace("max_accel: 5000", "max_accel: 5360")
                                + "\n[accel_homing]\naccel_chip: adxl345 toolhead\n" + saved_y)
-        self.axes.write_text(AXES.replace("homing_speed: 150", "homing_speed: 50")
+        self.axes.write_text(AXES.replace("min_home_dist: 10\n", "").replace("homing_speed: 150", "homing_speed: 50")
                              .replace("homing_speed: 35", "homing_speed: 50")
                              .replace("endstop_pin: !PA0", "endstop_pin: accel_homing:y")
                              .replace("homing_retract_dist: 3", "homing_retract_dist: 0"))
@@ -392,7 +571,7 @@ class HostFixture(unittest.TestCase):
                 self.config.write_text(CONFIG.replace("[beacon]", "[adxl345 toolhead]") +
                                        "\n[accel_homing]\naccel_chip: adxl345 toolhead\n"
                                        + option + ": " + value + "\n" + SAVED)
-                self.axes.write_text(AXES.replace("homing_speed: 150", "homing_speed: 75"))
+                self.axes.write_text(AXES.replace("homing_speed: 150", "homing_speed: 75").replace("min_home_dist: 10\n", ""))
                 before = self.config.read_bytes()
                 with self.assertRaisesRegex(installer.InstallError, conflict):
                     self.plan()
@@ -635,7 +814,7 @@ class HostFixture(unittest.TestCase):
                     "  max_report_travel = 01.500 # chosen reporting limit\n"
                     "max_startup_travel: 4.500 # chosen startup limit\n")
         self.config.write_text(CONFIG.replace("[beacon]", "[adxl345 toolhead]") + settings + SAVED)
-        self.axes.write_text(AXES.replace("homing_speed: 150", "homing_speed: 75"))
+        self.axes.write_text(AXES.replace("homing_speed: 150", "homing_speed: 75").replace("min_home_dist: 10\n", ""))
         before = self.config.read_bytes()
         changes = self.plan()[0]
         self.assertNotIn(self.config, changes)
@@ -810,6 +989,50 @@ class HostFixture(unittest.TestCase):
         self.assertIn(b"homing_retract_dist: 0", planned)
         self.assertIn(b"# min_home_dist: 10", planned)
 
+    def test_min_home_dist_migrates_into_plugin_section(self):
+        changes = self.plan()[0]
+        managed = changes[self.config.parent / installer.MANAGED]["data"]
+        self.assertIn(b"x_min_home_dist: 10\n", managed)
+        self.assertNotIn(b"y_min_home_dist", managed)
+        self.assertIn(b"# min_home_dist: 10", changes[self.axes]["data"])
+
+    def test_min_home_dist_zero_or_absent_not_migrated(self):
+        for value in ("min_home_dist: 0", "min_home_dist: 0.0"):
+            with self.subTest(value=value):
+                self.axes.write_text(AXES.replace("min_home_dist: 10", value))
+                managed = self.plan()[0][self.config.parent / installer.MANAGED]["data"]
+                self.assertNotIn(b"_min_home_dist:", managed)
+        self.axes.write_text(AXES.replace("min_home_dist: 10\n", ""))
+        managed = self.plan()[0][self.config.parent / installer.MANAGED]["data"]
+        self.assertNotIn(b"_min_home_dist:", managed)
+
+    def test_min_home_dist_invalid_value_changes_nothing(self):
+        for value in ("abc", "-1", "nan", "inf"):
+            with self.subTest(value=value):
+                self.axes.write_text(AXES.replace("min_home_dist: 10", "min_home_dist: " + value))
+                before = self.config.read_bytes(), self.axes.read_bytes()
+                with self.assertRaisesRegex(installer.InstallError, "No files changed"):
+                    self.plan()
+                self.assertEqual((self.config.read_bytes(), self.axes.read_bytes()), before)
+
+    def test_min_home_dist_rerun_does_not_duplicate(self):
+        self.require_symlinks()
+        changes = self.plan()[0]
+        installer.apply_plan({path: state for path, state in changes.items() if state["kind"] != "symlink"}, self.config)
+        again = self.plan()[0]
+        managed = again.get(self.config.parent / installer.MANAGED, {}).get("data", self.config.parent.joinpath(installer.MANAGED).read_bytes())
+        self.assertEqual(managed.count(b"x_min_home_dist:"), 1)
+        self.assertIn(b"x_min_home_dist: 10\n", managed)
+        self.assertEqual(managed.count(b"y_min_home_dist:"), 0)
+
+    def test_min_home_dist_existing_section_gets_value(self):
+        self.config.write_text(CONFIG.replace("[beacon]", "[adxl345 toolhead]") +
+                               "\n[accel_homing]\nmax_sample_age: 0.020\n" + SAVED)
+        changes = self.plan()[0]
+        planned = changes[self.config]["data"]
+        self.assertIn(b"x_min_home_dist: 10", planned)
+        self.assertNotIn(self.config.parent / installer.MANAGED, changes)
+
     def test_cli_retained_second_pass_conflict_precedes_service_checks_and_writes(self):
         self.retained_y_policy_fixture("homing_retract_dist: 3\nsecond_homing_speed: 75")
         policy = installer.load_motion_policy()
@@ -921,7 +1144,7 @@ class HostFixture(unittest.TestCase):
         legacy = ("\n [beacon_accel_homing] ; Preserve header comment\nbeacon: beacon\naccel_chip: beacon\n"
                   "x_threshold: 6.1\ny_threshold: 7.2\n# printer.beacon_accel_homing is historical\n")
         self.config.write_bytes((CONFIG + legacy + SAVED).encode())
-        self.axes.write_bytes(AXES.replace("tmc2209_stepper_x:virtual_endstop", "beacon_accel:x")
+        self.axes.write_bytes(AXES.replace("min_home_dist: 10\n", "").replace("tmc2209_stepper_x:virtual_endstop", "beacon_accel:x")
                               .replace("!PA0", "beacon_accel:y").encode())
         changes, _, sensor = self.plan("--generic-names", "--axes", "x")
         self.assertEqual(sensor, "beacon")
@@ -1236,6 +1459,116 @@ class HostFixture(unittest.TestCase):
         self.assertEqual(self.plan()[0], {})
         self.assertFalse((self.config.parent / ".accel_homing_backups").exists())
 
+    def install_files(self, *flags):
+        changes = {path: value for path, value in self.plan(*flags)[0].items() if value["kind"] != "symlink"}
+        self.assertIsNone(installer.apply_plan(changes, self.config))
+
+    def test_include_follows_options_added_to_last_stepper_section(self):
+        head = ("[printer]\nkinematics: corexy\nmax_velocity: 300\nmax_accel: 5000\n"
+                "[adxl345 toolhead]\ncs_pin: fixture:None\n"
+                "[stepper_x]\nendstop_pin: !PA0\nhoming_speed: 60\n")
+        cases = (("no SAVE_CONFIG", "[stepper_y]\nendstop_pin: !PA1\nhoming_speed: 60\n", "", ()),
+                 ("SAVE_CONFIG", "[stepper_y]\nendstop_pin: !PA1\nhoming_speed: 60\n", SAVED, ()),
+                 ("homing speed", "[stepper_y]\nendstop_pin: !PA1\n", SAVED, ("--homing-speed", "60")))
+        for label, last, tail, flags in cases:
+            with self.subTest(label):
+                managed = self.config.parent / installer.MANAGED
+                if managed.exists():
+                    managed.unlink()
+                self.config.write_text(head + last + tail)
+                self.install_files(*flags)
+                parsed = klipper_parse(self.config)
+                self.assertEqual(parsed.get("stepper_y", "homing_retract_dist"), "0")
+                self.assertEqual(parsed.get("stepper_y", "homing_speed"), "60")
+                self.assertEqual(parsed.get("accel_homing", "accel_chip"), "adxl345 toolhead")
+                text = self.config.read_text()
+                self.assertLess(text.rindex("homing_retract_dist: 0"), text.index("[include accel_homing.cfg]"))
+                if tail:
+                    self.assertTrue(text.endswith(tail))
+                    self.assertLess(text.index("[include accel_homing.cfg]"), text.index(installer.SAVE_MARKER))
+
+    def test_new_plugin_section_follows_options_added_to_retained_include(self):
+        managed = self.config.parent / installer.MANAGED
+        managed.write_text("[stepper_y]\nendstop_pin: !PA1\nhoming_speed: 60\n")
+        self.config.write_text("[printer]\nkinematics: corexy\nmax_velocity: 300\nmax_accel: 5000\n"
+                               "[adxl345 toolhead]\ncs_pin: fixture:None\n"
+                               "[stepper_x]\nendstop_pin: !PA0\nhoming_speed: 60\n"
+                               "[include accel_homing.cfg]\n" + SAVED)
+        self.install_files()
+        parsed = klipper_parse(self.config)
+        self.assertEqual(parsed.get("stepper_y", "homing_retract_dist"), "0")
+        self.assertFalse(parsed.has_option("accel_homing", "homing_retract_dist"))
+        self.assertEqual(parsed.get("accel_homing", "accel_chip"), "adxl345 toolhead")
+
+    def test_module_links_are_written_before_printer_configuration(self):
+        order = list(self.plan()[0])
+        links = [order.index(self.extras / name) for name in installer.MODULES]
+        self.assertLess(max(links), order.index(self.config))
+        self.assertLess(max(links), order.index(self.axes))
+
+    def test_interrupted_write_restores_prior_bytes_and_propagates(self):
+        for interruption in (KeyboardInterrupt, SystemExit):
+            with self.subTest(interruption.__name__):
+                calls = []
+                def interrupt_second(path, value):
+                    calls.append(path)
+                    if len(calls) == 2:
+                        raise interruption()
+                    installer.write_state(path, value)
+                stderr = io.StringIO()
+                with contextlib.redirect_stderr(stderr), self.assertRaises(interruption):
+                    installer.apply_plan({self.config: {"kind": "file", "data": b"changed"},
+                                          self.axes: {"kind": "file", "data": b"changed"}},
+                                         self.config, interrupt_second)
+                self.assertEqual(self.config.read_bytes(), (CONFIG + SAVED).encode())
+                self.assertEqual(self.axes.read_bytes(), AXES.encode())
+                self.assertIn("applied changes restored", stderr.getvalue())
+
+    def test_missing_git_info_directory_is_created_for_exclude(self):
+        self.require_symlinks()
+        shutil.rmtree(self.repo / ".git/info")
+        exclude = self.repo / ".git/info/exclude"
+        self.assertIn(exclude, self.plan()[0])
+        with mock.patch.object(installer, "discover_target", return_value=self.selected), \
+             mock.patch.object(installer, "__file__", str(self.source / "installer.py")), \
+             mock.patch.object(installer.os, "geteuid", return_value=1000, create=True), \
+             mock.patch.object(installer, "assert_idle", return_value="idle fixture"), \
+             contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(installer.main(["--no-restart", "--no-update-manager"]), 0)
+        self.assertEqual(exclude.read_text().splitlines(), ["klippy/extras/" + name for name in installer.MODULES])
+        shutil.rmtree(self.repo / ".git")
+        (self.repo / ".git").write_text("gitdir: /elsewhere\n")
+        self.assertNotIn(exclude, self.plan()[0])
+
+    def test_symlinked_main_config_into_another_directory_is_refused(self):
+        self.require_symlinks()
+        elsewhere = self.home / "config-repo"
+        elsewhere.mkdir()
+        os.replace(self.config, elsewhere / "printer.cfg")
+        os.symlink(elsewhere / "printer.cfg", self.config)
+        before = sorted(p.relative_to(self.home).as_posix() for p in self.home.rglob("*"))
+        argv = ["python", str(self.repo / "klippy/klippy.py"), str(self.config), "-a", str(self.home / "uds")]
+        live = installer.command_instance(argv, self.home, "fixture", pid=5, service="klipper.service")
+        for label, args, processes in (("common directories", installer.arguments([]), []),
+                                       ("explicit", installer.arguments(["--config", str(self.config)]), []),
+                                       ("running", installer.arguments([]), [live])):
+            with self.subTest(label), \
+                 self.assertRaisesRegex(installer.InstallError, "symlink into another directory"):
+                installer.discover_target(args, self.home, processes, [])
+        self.assertEqual(sorted(p.relative_to(self.home).as_posix() for p in self.home.rglob("*")), before)
+        chosen = installer.discover_target(installer.arguments(["--config", str(elsewhere / "printer.cfg")]),
+                                           self.home, [], [])
+        self.assertEqual(chosen["config"], (elsewhere / "printer.cfg").resolve())
+
+    def test_symlinked_config_directory_keeps_include_location(self):
+        self.require_symlinks()
+        linked = self.home / "linked-config"
+        os.symlink(self.config.parent, linked, target_is_directory=True)
+        argv = ["python", str(self.repo / "klippy/klippy.py"), str(linked / "printer.cfg")]
+        live = installer.command_instance(argv, self.home, "fixture", pid=5)
+        chosen = installer.discover_target(installer.arguments([]), self.home, [live], [])
+        self.assertEqual(chosen["config"], self.config.resolve())
+
 
 class SudoPolicyFixture(unittest.TestCase):
     def test_legacy_nss_source_must_be_absent_or_unambiguously_files_only(self):
@@ -1281,6 +1614,8 @@ class RestartFixture(unittest.TestCase):
                              executable=(self.home / "venv/bin/python").as_posix())
         self.processes = [dict(self.selected)]
         executable = self.selected["executable"]
+        (self.home / "venv/bin").mkdir(parents=True, exist_ok=True)
+        (self.home / "venv/bin/activate").write_text("")    # what Moonraker requires of a venv
         command = " ".join(shlex.quote(value) for value in (
             executable, (self.repo / "klippy/klippy.py").as_posix(), self.config.as_posix(),
             "-a", self.selected["socket"].as_posix()))
@@ -1847,6 +2182,8 @@ class UninstallFixture(unittest.TestCase):
         self.assertEqual(len(plan["manual_config"]), 2)
         self.assertIn("homing_speed: 73", self.axes.read_text())
         self.assertIn("homing_retract_dist: 0", self.axes.read_text())
+        self.assertIn("# diag_pin: ^PB0", self.axes.read_text())
+        self.assertIn("\nhome_current: 0.6\n", self.axes.read_text())
         self.assertIn("# accel_homing previous: endstop_pin: NEVER_RESTORE", self.axes.read_text())
         graph = installer.ConfigGraph(self.config)
         self.assertIsNone(graph.one("stepper_x").get("endstop_pin"))
@@ -2098,6 +2435,42 @@ class UninstallFixture(unittest.TestCase):
         self.config.write_text(CONFIG)
         self.assertEqual(self.remove()["entries"], [])
         self.assertFalse((self.config.parent / ".accel_homing_backups").exists())
+
+    def test_uninstall_removes_klipper_activation_receipt(self):
+        self.install()
+        receipt = installer.activation_path(self.selected)
+        installer.save_activation(receipt, self.selected, "skipped", reason="--no-restart")
+        plan = self.remove()
+        self.assertIn(str(receipt), [entry["path"] for entry in plan["entries"]])
+        self.assertFalse(receipt.exists())
+        self.assertEqual(self.remove()["entries"], [])
+        receipt.mkdir()
+        with self.assertRaises(installer.InstallError):
+            installer.make_uninstall_plan(self.selected)
+
+    def test_no_update_manager_uninstall_skips_moonraker_for_stopped_klipper(self):
+        self.install()
+        receipt = self.config.parent / ".accel_homing_updater.json"
+        receipt.write_text("{}\n")
+        unreachable = mock.Mock()
+        unreachable.make_uninstall_plan.side_effect = installer.InstallError(
+            "Moonraker updater: the selected Klipper has no verified API socket")
+        with mock.patch.object(installer, "load_updater", return_value=unreachable):
+            with self.assertRaisesRegex(installer.InstallError, "no verified API socket"):
+                installer.make_uninstall_plan(self.selected)
+        output = io.StringIO()
+        with mock.patch.object(installer, "load_updater", side_effect=AssertionError("Moonraker was consulted")), \
+             mock.patch.object(installer, "discover_target", return_value=self.selected), \
+             mock.patch.object(installer.os, "geteuid", return_value=1000, create=True), \
+             contextlib.redirect_stdout(output):
+            self.assertEqual(installer.main(["--uninstall", "--no-update-manager"]), 0)
+        self.assertIn("Selected Klipper is stopped", output.getvalue())
+        self.assertIn("delete that section by hand", output.getvalue())
+        self.assertIn("[update_manager accel_homing]", output.getvalue())
+        graph = installer.ConfigGraph(self.config)
+        self.assertIsNone(graph.one("accel_homing", False))
+        self.assertIsNone(graph.one("stepper_x").get("endstop_pin"))
+        self.assertEqual(receipt.read_text(), "{}\n")
 
 
 if __name__ == "__main__":

@@ -22,7 +22,9 @@ import uuid
 
 MODULES = ("accel_homing.py", "beacon_accel_homing.py", "accel_homing_backends.py",
            "accel_homing_workflows.py", "accel_homing_model.py", "accel_homing_axes.py", "accel_homing_config.py", "accel_homing_charts.py",
-           "accel_homing_troubleshoot.py", "accel_homing_experiment.py")
+           "accel_homing_troubleshoot.py", "accel_homing_experiment.py",
+           "accel_homing_filter.py", "accel_homing_auto.py", "accel_homing_auto_notch.py",
+           "accel_homing_stop.py")
 SENSORS = {"beacon", "adxl345", "lis2dw", "lis3dh", "mpu9250", "icm20948"}
 SAVE_MARKER = "#*# <---------------------- SAVE_CONFIG ---------------------->"
 MANAGED = "accel_homing.cfg"
@@ -106,7 +108,8 @@ def command_instance(argv, cwd, origin, pid=None, service=None):
     if len(positional) != 1:
         return None
     return dict(repo=script.parent.parent, config=canonical(positional[0], cwd), socket=api_socket,
-                pid=pid, service=service, origin=origin, executable=argv[0])
+                pid=pid, service=service, origin=origin, executable=argv[0],
+                config_dir=canonical(Path(positional[0]).parent, cwd))
 
 
 def proc_instances(proc_root=Path("/proc")):
@@ -131,6 +134,7 @@ def proc_instances(proc_root=Path("/proc")):
                                      "running process " + process.name, int(process.name), service)
             if found:
                 found["service_scope"] = scope
+                found["uid"] = process.stat().st_uid
                 # Field 22 follows the parenthesized command, which may contain spaces.
                 try:
                     fields = (process / "stat").read_text().rsplit(") ", 1)[1].split()
@@ -170,6 +174,8 @@ def service_instances(home):
                                          str(unit), service=unit.name)
                 if found:
                     found["service_scope"] = "user" if directory == directories[-1] else "system"
+                    users = re.findall(r"^\s*User\s*=\s*(\S*)\s*$", text, re.M)
+                    found["user"] = users[-1] if users else ""
                     instances.append(found)
             except (OSError, ValueError):
                 continue
@@ -224,15 +230,21 @@ def discover_target(args, home=None, processes=None, services=None):
                                    "environment-based units/drop-ins require a readable running /proc command." % service)
             repos = [repo] if repo else sorted({canonical(p) for pattern in ("klipper", "kalico", "klipper-*", "kalico-*")
                                                for p in home.glob(pattern) if (p / "klippy/klippy.py").is_file()})
-            configs = [config] if config else sorted({canonical(p) for pattern in (
-                "printer_data/config/printer.cfg", "printer_data*/config/printer.cfg", "printer_*/config/printer.cfg", "printer.cfg")
-                for p in home.glob(pattern) if p.is_file()})
+            found = {}
+            for pattern in ("printer_data/config/printer.cfg", "printer_data*/config/printer.cfg",
+                            "printer_*/config/printer.cfg", "printer.cfg"):
+                for p in home.glob(pattern):
+                    if p.is_file():
+                        found.setdefault(canonical(p), set()).add(canonical(p.parent))
+            configs = [config] if config else sorted(found)
             if len(repos) != 1 or len(configs) != 1:
                 raise InstallError("Cannot choose one checkout/main config. Set --klipper-path /path/to/klipper "
                                    "--config /path/to/printer.cfg (and --service on multi-instance hosts). "
                                    "Checkouts: %s; configs: %s" % (repos, configs))
+            directories = {canonical(Path(args.config).parent)} if config else found[configs[0]]
             selected = dict(repo=repos[0], config=configs[0], socket=None, service=None, pid=None,
-                            executable=None, origin="explicit paths/common directories (stopped host)")
+                            executable=None, origin="explicit paths/common directories (stopped host)",
+                            config_dir=configs[0].parent if configs[0].parent in directories else min(directories))
         overlap = [p for p in processes if p["repo"] == selected["repo"] or p["config"] == selected["config"]]
         if overlap:
             raise InstallError("Selected paths overlap a live instance with different arguments/service. "
@@ -243,6 +255,10 @@ def discover_target(args, home=None, processes=None, services=None):
         raise InstallError("Not a compatible checkout (requires klippy/klippy.py and klippy/extras): %s" % selected["repo"])
     if not selected["config"].is_file():
         raise InstallError("Main config not found: %s" % selected["config"])
+    if selected.get("config_dir", selected["config"].parent) != selected["config"].parent:
+        raise InstallError("Main config is a symlink into another directory: Klipper reads includes next to %s, "
+                           "but the file is %s. Start Klipper with the real file path, or replace the link with "
+                           "the file. No files changed." % (selected["config_dir"], selected["config"]))
     return selected
 
 
@@ -437,8 +453,58 @@ def validate_generic_names(graph, existing):
                                    "no files changed." % (document.path, index + 1))
 
 
-def validate_homing_speeds(graph, args, family, existing):
+def plan_gentle_homing(graph, args, existing):
+    """Opt in an already-installed set of rails without reconverting hardware."""
+    configured = existing.get("gentle_homing", "False").strip().lower() if existing else "false"
+    if configured not in ("0", "false", "no", "off", "1", "true", "yes", "on"):
+        raise InstallError("gentle_homing must be a boolean. No files changed.")
+    if not getattr(args, "gentle_homing", False) and configured in ("0", "false", "no", "off"):
+        return None
+    if args.homing_speed is not None:
+        raise InstallError("--gentle-homing cannot be combined with --homing-speed. No files changed.")
+    if existing is None:
+        raise InstallError("--gentle-homing requires an existing accel_homing installation. No files changed.")
+    acceleration_limit = load_motion_policy().GENTLE_MAX_ACCEL
+    owned = {}
+    for axis in ("x", "y"):
+        rail = graph.one("stepper_" + axis, False)
+        if (rail is not None and rail.get("endstop_pin", "").lstrip("!^~") in
+                ("accel_homing:" + axis, "beacon_accel:" + axis)):
+            owned[axis] = rail
+    if not owned or set(args.axes) != set(owned):
+        raise InstallError("--gentle-homing must select all and only existing plugin-owned axes "
+                           "(%s); it cannot convert physical endstops. Use --axes %s. No files changed."
+                           % (", ".join(owned) or "none", ",".join(owned) or "<installed axes>"))
+    for axis, rail in owned.items():
+        try:
+            retract = float(rail.get("homing_retract_dist", "5"))
+            minimum = float(rail.get("min_home_dist", str(retract)))
+        except ValueError:
+            raise InstallError("--gentle-homing requires numeric %s homing distances. No files changed."
+                               % axis.upper())
+        if not all(math.isfinite(value) and value >= 0 for value in (retract, minimum)):
+            raise InstallError("--gentle-homing requires finite nonnegative %s homing distances. No files changed."
+                               % axis.upper())
+        if retract or minimum:
+            raise InstallError("--gentle-homing does not change %s retract/rehome settings; an active second pass "
+                               "is unsupported. Review homing_retract_dist/min_home_dist first. No files changed."
+                               % axis.upper())
+        if rail.get("homing_accel") is not None:
+            raise InstallError("--gentle-homing does not remove %s rail homing_accel; that override can bypass "
+                               "the shared acceleration cap. Review it first. No files changed." % axis.upper())
+    try:
+        acceleration = float(existing.get("homing_accel", str(acceleration_limit)))
+    except ValueError:
+        raise InstallError("--gentle-homing requires numeric plugin homing_accel. No files changed.")
+    if not math.isfinite(acceleration) or acceleration < 0:
+        raise InstallError("--gentle-homing requires finite nonnegative plugin homing_accel. No files changed.")
+    return min(acceleration, acceleration_limit) if acceleration else acceleration_limit
+
+
+def validate_homing_speeds(graph, args, family, existing, homing_accel_override=None):
     """Validate selected rails and retained users of explicit shared limits."""
+    gentle_speed_limit = (load_motion_policy().GENTLE_MAX_SPEED
+                          if homing_accel_override is not None else None)
     overrides = {name: getattr(args, name) for name in
                  ("max_report_travel", "max_startup_travel")
                  if getattr(args, name) is not None}
@@ -453,6 +519,8 @@ def validate_homing_speeds(graph, args, family, existing):
             velocity = float(printer.get("max_velocity", "nan"))
             acceleration = float(printer.get("max_accel", "nan"))
             homing_accel = float(existing.get("homing_accel", "5000")) if existing else 5000.0
+            if homing_accel_override is not None:
+                homing_accel = homing_accel_override
             age = float(existing.get("max_sample_age", "0.070")) if existing else 0.070
             travel = (overrides["max_report_travel"] if "max_report_travel" in overrides else
                       existing.get("max_report_travel") if existing else None)
@@ -500,6 +568,10 @@ def validate_homing_speeds(graph, args, family, existing):
             raise InstallError("%s homing_speed must be numeric. No files changed." % axis.upper())
         requested = args.homing_speed is not None and axis in args.axes
         speed = args.homing_speed if requested else original_speed
+        if gentle_speed_limit is not None:
+            if not math.isfinite(original_speed) or original_speed <= 0:
+                raise InstallError("--gentle-homing requires finite positive configured homing speeds. No files changed.")
+            speed = min(original_speed, gentle_speed_limit)
         if not math.isfinite(speed) or speed <= 0:
             raise InstallError("Homing speeds must be finite and positive. No files changed.")
         effective = min(speed, velocity) if family != "beacon" else speed
@@ -614,7 +686,8 @@ def make_plan(source, selected, args):
                for location in ("extras", "plugins")):
         raise InstallError("Configured [%s] has no installed driver in klippy/extras or klippy/plugins. "
                            "Install its normal driver first." % sensor)
-    speeds = validate_homing_speeds(graph, args, family, existing)
+    gentle_accel = plan_gentle_homing(graph, args, existing)
+    speeds = validate_homing_speeds(graph, args, family, existing, gentle_accel)
     changes, messages = PlannedChanges(), []
     for path, document in graph.documents.items():
         changes.expected[path] = dict(snapshot(path), data=base64.b64encode(document.original).decode("ascii"))
@@ -647,13 +720,38 @@ def make_plan(source, selected, args):
                         "limits are not physical stopping guarantees."
                         % ", ".join("%s=%s mm" % item for item in overrides.items()))
         messages.append("%s homing_speed: %s."
-                        % ("Preserved configured" if args.homing_speed is None else "Explicitly selected",
+                        % ("Gentle capped" if gentle_accel is not None else
+                           "Preserved configured" if args.homing_speed is None else "Explicitly selected",
                            ", ".join("%s=%.12g mm/s" % (axis.upper(), speed)
                                      for axis, (_rail, speed, _effective) in speeds.items())))
+    migrated = {}
+    for axis, (rail, _speed, _effective) in speeds.items():
+        try:
+            distance = float(rail.get("min_home_dist", "0"))
+        except ValueError:
+            distance = math.nan
+        if not math.isfinite(distance) or distance < 0:
+            raise InstallError("%s min_home_dist must be a finite nonnegative number. No files changed."
+                               % axis.upper())
+        if distance > 0:
+            migrated[axis + "_min_home_dist"] = "%.12g" % distance
+    if migrated:
+        messages.append("Moved stepper min_home_dist into [accel_homing] as %s (accel_homing confirms every home; its back-off is at least this)."
+                        % ", ".join("%s=%s" % item for item in migrated.items()))
+    plugin_options = dict(overrides, **migrated)
+    appended = []
     if existing:
         existing.replace("accel_chip", sensor)
-        for name, value in overrides.items():
+        for name, value in plugin_options.items():
             existing.replace(name, value)
+        if gentle_accel is not None:
+            existing.replace("gentle_homing", "True")
+            existing.replace("homing_accel", "%.12g" % gentle_accel)
+            messages.append("Gentle homing explicitly enabled: %s; shared homing_accel %.12g mm/s^2. "
+                            "Existing currents, diagnostic pins and retract/rehome settings are preserved. "
+                            "Recalibrate all selected axes at these settings before ordinary homing."
+                            % (", ".join("%s=%.12g mm/s" % (axis.upper(), speed)
+                                         for axis, (_rail, speed, _effective) in speeds.items()), gentle_accel))
     else:
         managed = selected["config"].parent / MANAGED
         included_managed = graph.documents.get(canonical(managed))
@@ -663,16 +761,19 @@ def make_plan(source, selected, args):
                    "# Independent overrides; leave commented to use SAVE_CONFIG calibration models.\n"
                    "[accel_homing]\naccel_chip: " + sensor + "\n"
                     "#x_threshold: 8.0\n#y_threshold: 8.0\n#model: default\n"
-                    + "".join("%s: %s\n" % item for item in overrides.items()))
+                    + "".join("%s: %s\n" % item for item in plugin_options.items()))
         if included_managed is not None:
-            included_managed.insertions.setdefault(included_managed.active_end, []).append(
-                included_managed.newline + content.replace("\n", included_managed.newline))
+            appended.append((included_managed, included_managed.newline
+                             + content.replace("\n", included_managed.newline)))
         else:
             changes[managed] = {"kind": "file", "data": content.encode("utf-8")}
         if included_managed is None and not any(managed.match(pattern) for pattern in graph.include_patterns):
             main = graph.documents[selected["config"]]
-            main.insertions.setdefault(main.active_end, []).append(main.newline + "[include " + MANAGED + "]" + main.newline + main.newline)
+            appended.append((main, main.newline + "[include " + MANAGED + "]" + main.newline + main.newline))
     for axis, (rail, speed, actual_speed) in speeds.items():
+        if gentle_accel is not None:
+            rail.replace("homing_speed", "%.12g" % speed)
+            continue
         if not (generic_names and rail.get("endstop_pin") == "beacon_accel:" + axis):
             rail.replace("endstop_pin", prefix + ":" + axis)
         rail.replace("homing_retract_dist", "0")
@@ -686,12 +787,18 @@ def make_plan(source, selected, args):
         for name in graph.sections:
             if re.match(r"^tmc\w+ stepper_" + axis + r"\d*$", name):
                 driver = graph.one(name)
-                for key in ("diag_pin", "diag0_pin", "diag1_pin", "home_current"):
+                for key in ("diag_pin", "diag0_pin", "diag1_pin"):
                     driver.disable(key)
-    for document in graph.documents.values():
-        data = document.rendered()
-        if data != document.original:
-            changes[document.path] = {"kind": "file", "data": data}
+                if driver.get("home_current") is None and any(
+                        re.match(r"^\s*[#;]\s*home_current\s*[:=]", driver.document.lines[index])
+                        for index in range(driver.start + 1, driver.end)):
+                    messages.append("[%s] has a commented-out home_current; installers before this version "
+                                    "commented it out. %s homes at run_current until you restore that line "
+                                    "by hand." % (driver.name, axis.upper()))
+    # Options added to a document's last section share its end index; new
+    # sections must follow them or the options would land under the new header.
+    for document, text in appended:
+        document.insertions.setdefault(document.active_end, []).append(text)
     for module in MODULES:
         link, wanted = selected["repo"] / "klippy/extras" / module, str(source / module)
         if link.is_symlink():
@@ -704,8 +811,9 @@ def make_plan(source, selected, args):
         changes[link] = {"kind": "symlink", "target": wanted}
         if link in getattr(args, "_migration_expected", {}):
             changes[link]["expected"] = dict(args._migration_expected[link])
-    exclude = selected["repo"] / ".git/info/exclude"
-    if exclude.parent.is_dir():
+    git_directory = selected["repo"] / ".git"
+    exclude = git_directory / "info/exclude"
+    if exclude.parent.is_dir() or (git_directory.is_dir() and not os.path.lexists(str(exclude.parent))):
         before = exclude.read_bytes() if exclude.exists() else b""
         text = before.decode("utf-8")
         missing = ["klippy/extras/" + name for name in MODULES if "klippy/extras/" + name not in text.splitlines()]
@@ -715,6 +823,10 @@ def make_plan(source, selected, args):
                                 "expected": snapshot(exclude)}
             if changes[exclude]["expected"].get("kind") == "file":
                 changes[exclude]["expected"]["data"] = base64.b64encode(before).decode("ascii")
+    for document in graph.documents.values():
+        data = document.rendered()
+        if data != document.original:
+            changes[document.path] = {"kind": "file", "data": data}
     for path, change in changes.items():
         change.setdefault("expected", snapshot(path))
         if path in graph.documents:
@@ -1023,7 +1135,30 @@ def sudo_has_terminal():
     return True
 
 
+def is_root():
+    return hasattr(os, "geteuid") and os.geteuid() == 0
+
+
+def root_run(selected):
+    """Whether the selected Klipper itself runs as root (the only case root may install for)."""
+    if selected.get("pid"):
+        return selected.get("uid") == 0
+    if selected.get("service"):
+        return selected.get("service_scope") == "system" and selected.get("user") in ("", "root", "0")
+    try:
+        return os.stat(str(selected["repo"])).st_uid == 0 and os.stat(str(selected["config"])).st_uid == 0
+    except OSError:
+        return False
+
+
+def as_root(plan):
+    # Root needs no sudo; any other user runs the exact command through it.
+    return [] if plan.get("sudo") is None else [plan["sudo"], "-n", "-u", "root", "--"]
+
+
 def restart_permission(plan, acquire=False):
+    if plan.get("sudo") is None:
+        return
     # Listing permission alone never proves passwordless execution. A cached
     # validation or an explicit NOPASSWD tag for this root command is required.
     validation_command = [plan["sudo"], "-n", "-u", "root", "-v"]
@@ -1050,8 +1185,8 @@ def restart_permission(plan, acquire=False):
 
 
 def prepare_restart(selected):
-    systemctl, sudo = shutil.which("systemctl"), shutil.which("sudo")
-    if not systemctl or not sudo:
+    systemctl, sudo = shutil.which("systemctl"), None if is_root() else shutil.which("sudo")
+    if not systemctl or not (sudo or is_root()):
         raise InstallError("Automatic restart requires systemctl and sudo. Use --no-restart for manual host activation.")
     identity = service_identity(selected, systemctl)
     if (identity["pid"] != selected.get("pid")
@@ -1111,7 +1246,7 @@ def activate_install(selected, plan, backup=None):
         # No interactive authentication, filesystem writes or waits occur between
         # the last idle proof and sending this restart request.
         attempted = True
-        result = service_command([plan["sudo"], "-n", "-u", "root", "--"] + plan["service_command"], timeout=45)
+        result = service_command(as_root(plan) + plan["service_command"], timeout=45)
         if result.returncode:
             raise InstallError("systemctl restart failed (exit %s): %s" % (result.returncode, result.stderr.strip()))
         after = restarted_process(selected, plan)
@@ -1222,7 +1357,7 @@ def execute_transaction(entries, config, metadata, writer=write_state, before_wr
             writer(path, entry["after"])
             expected_inputs[str(path)] = entry["after"]
         verify_inputs()
-    except Exception as exc:
+    except BaseException as exc:
         errors = []
         for entry in reversed(applied):
             try:
@@ -1233,15 +1368,19 @@ def execute_transaction(entries, config, metadata, writer=write_state, before_wr
                 write_state(Path(entry["path"]), entry["before"])
             except Exception as undo:
                 errors.append("%s: %s" % (entry["path"], undo))
-        raise InstallError("%s failed; %s. No persistent backup was created. Cause: %s%s" %
-                           ("Uninstall" if metadata.get("operation") == "uninstall" else "Installation",
-                            "recovery needs manual repair" if errors else "applied changes restored", exc,
-                            ("; " + "; ".join(errors)) if errors else ""))
+        message = ("%s failed; %s. No persistent backup was created. Cause: %s%s" %
+                   ("Uninstall" if metadata.get("operation") == "uninstall" else "Installation",
+                    "recovery needs manual repair" if errors else "applied changes restored", str(exc) or type(exc).__name__,
+                    ("; " + "; ".join(errors)) if errors else ""))
+        if not isinstance(exc, Exception):
+            print(message, file=sys.stderr)
+            raise
+        raise InstallError(message)
     return None
 
 
-def make_uninstall_plan(selected):
-    plan = load_uninstaller().make_plan(selected, uninstall_api())
+def make_uninstall_plan(selected, update_manager=True):
+    plan = load_uninstaller().make_plan(selected, uninstall_api(), update_manager)
     assert_uninstall_consumers(selected, plan)
     return plan
 
@@ -1313,6 +1452,8 @@ def arguments(argv=None):
     parser.add_argument("--axes", default="x,y", help="x,y (default), x or y")
     parser.add_argument("--homing-speed", type=float,
                         help="explicitly replace selected homing speeds; default preserves configured values and rejects policy conflicts")
+    parser.add_argument("--gentle-homing", action="store_true",
+                        help="opt in all existing plugin axes to gentle homing, at most 40 mm/s and 1000 mm/s^2; preserve hardware settings")
     parser.add_argument("--max-report-travel", type=float,
                         help="opt into generic max_report_travel in mm (finite 0.1..2); otherwise preserve an explicit configured limit or leave disabled")
     parser.add_argument("--max-startup-travel", type=float,
@@ -1335,6 +1476,8 @@ def arguments(argv=None):
         parser.error("--max-report-travel and --max-startup-travel apply only to installation/update")
     if (args.rollback or args.uninstall) and args.generic_names:
         parser.error("--generic-names applies only to installation/update")
+    if args.gentle_homing and (args.rollback or args.uninstall or args.homing_speed is not None):
+        parser.error("--gentle-homing applies only to installation/update and cannot be combined with --homing-speed")
     return args
 
 
@@ -1368,6 +1511,12 @@ def _lexical_python(value):
                            "A relative service command cannot establish its environment." % value)
     # Resolving bin/python's symlink would silently select the system prefix.
     return os.path.abspath(str(path))
+
+
+def moonraker_can_update(selected, python=None):
+    """Moonraker's update manager fails to load unless Klipper's Python is in a virtualenv."""
+    executable = selected.get("executable") or python
+    return not executable or (Path(_lexical_python(executable)).parent.parent / "bin/activate").is_file()
 
 
 def assert_python_instance(selected, executable):
@@ -1407,7 +1556,15 @@ def inspect_plotting_python(selected, explicit=None):
     except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
         raise InstallError("Cannot interrogate selected Klipper Python %s: %s" % (executable, exc))
     uid = os.getuid() if hasattr(os, "getuid") else None
-    if (not isinstance(details, dict) or details.get("uid") != uid or uid == 0
+    if uid == 0 and root_run(selected):
+        # Klipper itself runs as root, possibly on the system Python. Plot
+        # wheels still go to this checkout's private directory, never the prefix.
+        if (not isinstance(details, dict) or details.get("uid") != 0 or details.get("prefix_uid") != 0
+                or not details.get("cache_tag")
+                or _lexical_python(details.get("executable", "")) != executable):
+            raise InstallError("Selected Python %s is not a verified root-owned interpreter of the root-run "
+                               "Klipper. No global pip fallback is permitted." % executable)
+    elif (not isinstance(details, dict) or details.get("uid") != uid or uid == 0
             or details.get("prefix_uid") != uid or details.get("writable") is not True
             or details.get("venv_config") is not True or not details.get("cache_tag")
             or details.get("prefix") == details.get("base_prefix")
@@ -1496,15 +1653,21 @@ def main(argv=None):
     args = arguments(argv)
     if args.rollback:
         rollback(args.rollback)
-    if hasattr(os, "geteuid") and os.geteuid() == 0:
-        raise InstallError("Run as the Klipper service user, not root. Only the detected host-service restart uses sudo.")
     selected = discover_target(args)
+    if is_root() and not root_run(selected):
+        raise InstallError("Run as the Klipper service user, not root: the selected Klipper does not run as root. "
+                           "Root may install only for a Klipper that itself runs as root.")
     print("Checkout: %s\nMain config: %s\nDetection: %s\nService: %s\nExecutable: %s" %
           (selected["repo"], selected["config"], selected["origin"], selected["service"] or "none", selected["executable"] or "stopped host"))
     if args.uninstall:
-        plan = make_uninstall_plan(selected)
+        plan = make_uninstall_plan(selected, not args.no_update_manager)
         for entry in plan["entries"]:
             print("Remove plugin state from %s (%s -> %s)" % (entry["path"], entry["before"]["kind"], entry["after"]["kind"]))
+        if args.no_update_manager:
+            print("Moonraker was not checked or changed (--no-update-manager). If moonraker.conf or one of its "
+                  "includes has an [update_manager accel_homing] section, delete that section by hand, keep the "
+                  "base [update_manager] section, and restart Moonraker while idle. Any updater receipts in %s are "
+                  "kept until an uninstall without --no-update-manager." % selected["config"].parent)
         if args.dry_run:
             print("Uninstall dry run: %d current file change(s); no writes, restart, or movement." % len(plan["entries"]))
             return 0
@@ -1513,8 +1676,9 @@ def main(argv=None):
             return 0
         print(assert_idle(selected))
         apply_uninstall_plan(plan, selected)
-        print("Uninstalled the recognized current plugin configuration, module links and updater registration. "
-              "No persistent backups were created; historical settings were not restored.")
+        print("Uninstalled the recognized current plugin configuration, module links%s. "
+              "No persistent backups were created; historical settings were not restored."
+              % ("" if args.no_update_manager else " and updater registration"))
         print("Before restarting Klipper, configure valid physical/sensorless endstops and review homing settings "
               "and any macros that called the plugin. Existing comments are reference only, not restored settings.")
         print("Source checkout, caches, charts, configuration files and existing backup directories were retained.")
@@ -1527,6 +1691,10 @@ def main(argv=None):
         raise InstallError("This instance has a managed Moonraker updater. Uninstall its managed registration "
                            "before switching to --no-update-manager; otherwise UI updates would target code "
                            "that Klipper no longer loads. No printer files changed.")
+    if not args.no_update_manager and not moonraker_can_update(selected, args.klipper_python):
+        raise InstallError("Moonraker's update manager cannot load here: Klipper runs on a Python outside a "
+                           "virtualenv, which Moonraker rejects. Install with --no-update-manager and update with "
+                           "git pull. No printer files changed.")
     updater_api = None if args.no_update_manager else load_updater()
     updater = None
     planning_args = updater_api.migration_args(selected, args, uninstall_api()) if updater_api else args
@@ -1596,6 +1764,9 @@ def main(argv=None):
     try:
         if updater:
             updater_api.publish_source(updater, uninstall_api(), before_write)
+        exclude = selected["repo"] / ".git/info/exclude"
+        if exclude in changes and not os.path.lexists(str(exclude.parent)):
+            exclude.parent.mkdir()
         if changes:
             options = {"updater": updater} if updater else {}
             apply_plan(changes, selected["config"], selected=selected, before_write=before_write, **options)

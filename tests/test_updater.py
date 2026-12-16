@@ -600,6 +600,22 @@ class UpdaterFixture(unittest.TestCase):
         self.assertFalse((self.config.parent / updater.ACTIVATION_RECEIPT).exists())
         self.assertEqual((old / "garbage").read_text(), "untouched")
 
+    def test_no_update_manager_uninstall_of_stopped_klipper_leaves_registration_and_receipt(self):
+        self.install_config(self.updater_plan())
+        registration = self.moon_config.read_bytes()
+        receipt = (self.config.parent / updater.RECEIPT).read_bytes()
+        stopped = dict(self.selected, socket=None, pid=None)
+        with mock.patch.object(installer, "assert_uninstall_consumers"):
+            with self.assertRaisesRegex(installer.InstallError, "no verified API socket"):
+                installer.make_uninstall_plan(stopped)
+            with mock.patch.object(updater, "moonraker_instances", side_effect=AssertionError("Moonraker queried")):
+                plan = installer.make_uninstall_plan(stopped, update_manager=False)
+                self.assertIsNone(installer.apply_uninstall_plan(plan, stopped))
+        self.assertIsNone(plan["updater"])
+        self.assertNotIn("accel_homing:", self.axes.read_text())
+        self.assertEqual(self.moon_config.read_bytes(), registration)
+        self.assertEqual((self.config.parent / updater.RECEIPT).read_bytes(), receipt)
+
     def test_uninstall_refuses_concurrent_registration_edit(self):
         self.install_config(self.updater_plan())
         plan = updater.make_uninstall_plan(self.selected, installer.uninstall_api())
@@ -760,6 +776,20 @@ class IsolatedGitSourceTests(unittest.TestCase):
         backup = installer.apply_plan(changes, self.config, writer=write, selected=self.selected, updater=plan)
         self.refresh()
         return plan, backup
+
+    def test_switch_from_main_to_tracking_dev_updates_only_registration_branch(self):
+        with self.migration_links() as (_, write):
+            self.install(write)
+            before = self.moon_config.read_bytes()
+            self.run_git(self.remote, "branch", "dev", "main")
+            self.run_git(self.source, "fetch", self.remote.as_uri(), "dev:refs/remotes/origin/dev")
+            self.run_git(self.source, "switch", "--track", "origin/dev")
+            plan, _ = self.install(write)
+            self.assertEqual(plan["context"]["branch"], "dev")
+            self.assertIn(b"primary_branch: main", before)
+            self.assertEqual(self.moon_config.read_bytes(), before.replace(b"primary_branch: main", b"primary_branch: dev"))
+            self.assertNotIn(self.moon_config, self.updater_plan()["changes"])
+            self.assertEqual(self.run_git(self.source, "rev-parse", "main"), self.commit)
 
     def test_native_clone_without_manifest_is_reused_without_git_mutations_or_source_backups(self):
         plan = self.updater_plan()

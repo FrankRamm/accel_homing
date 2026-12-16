@@ -21,6 +21,9 @@ from accel_homing_charts import write_capture
 from accel_homing_model import AccelHomingModel
 from harness import CommandError, ConfigError, FakeReactor, plugin
 
+# Default per-axis back-off of the simulated owner.
+BACK_OFF = {"x": 5.0, "y": 5.0}
+
 
 class FakePNGRenderer:
     """Exercise payload/provenance integration without importing plotting libs."""
@@ -65,6 +68,9 @@ class Config:
 
     def get(self, name, default=None):
         return self.options.get(name, default)
+
+    def getboolean(self, name):
+        return str(self.options[name]).lower() in ("true", "1", "yes", "on")
 
     def getfloat(self, name, default=None, minval=None, maxval=None):
         return self._number(float, name, default, minval, maxval)
@@ -433,7 +439,7 @@ class Rig:
         self.owner = types.SimpleNamespace(
             printer=self, reactor=self.reactor, toolhead=self.toolhead, name="accel_homing",
             threshold_g={"x": 8.0, "y": 9.0}, impact_sign={"x": 0, "y": 0},
-            homing_accel=5000.0, back_off_dist=5.0, full_scale_g=16.0,
+            homing_accel=5000.0, back_off_dist={"x": 5.0, "y": 5.0}, full_scale_g=16.0,
             homing_active=False, attempt=None, last={}, operation_generation=0, saved_accel=None,
             endstops={"x": object(), "y": object()},
             rails_by_axis={"x": Rail(), "y": Rail(bounds=(0.0, 200.0))},
@@ -447,7 +453,8 @@ class Rig:
         self.owner.stop_noise_measurement = self.stop_noise
         self.owner.collect_noise_window = self.collect_noise
         for method in ("_retract_completed_home", "release_workflow_home", "_limit_accel",
-                       "_restore_accel", "_set_accel"):
+                       "_restore_accel", "_set_accel", "_check_back_off_range", "_rehome_short_axes",
+                       "_verify_after_each_rail"):
             setattr(self.owner, method, types.MethodType(getattr(plugin.BeaconAccelHoming, method), self.owner))
         self.workflow = AccelHomingWorkflows(self.owner, self.config)
         self.workflow.renderer = FakePNGRenderer()
@@ -546,7 +553,7 @@ class Rig:
                 "capture_axes_map": [[0, 1], [1, 1], [2, 1]],
                 "sensor_axes_map": [[0, 1], [1, 1], [2, 1]], "sensor_rate_hz": 1000.0}
 
-    def start_noise(self):
+    def start_noise(self, axis_mapping=None):
         self.noise_calls.append("start")
         self.noise_window_count = 0
         self.owner.noise_session = object()
@@ -986,7 +993,7 @@ class SafeZHomingWorkflowTests(unittest.TestCase):
                 self.assertEqual(rig.capture_stops, 11)
                 self.assertFalse(rig.capture_active)
                 self.assertIsNone(rig.workflow.session)
-                self.assertEqual(rig.owner.back_off_dist, 5.0)
+                self.assertEqual(rig.owner.back_off_dist, BACK_OFF)
                 self.assertEqual(rig.workflow.last_result["result"], "calibrated")
 
     def test_native_owner_is_revalidated_between_trials_and_after_manual_center_wait(self):
@@ -1018,7 +1025,7 @@ class SafeZHomingWorkflowTests(unittest.TestCase):
                     self.assertFalse(rig.capture_active)
                     self.assertIsNone(rig.workflow.session)
                     self.assertEqual(rig.owner.threshold_g, {"x": 8.0, "y": 9.0})
-                    self.assertEqual(rig.owner.back_off_dist, 5.0)
+                    self.assertEqual(rig.owner.back_off_dist, BACK_OFF)
                     self.assertEqual(rig.workflow.last_result["result"], "aborted")
 
     def test_unavailable_native_api_or_command_factory_fails_before_side_effects(self):
@@ -1063,7 +1070,7 @@ class SafeZHomingWorkflowTests(unittest.TestCase):
                 self.assertFalse(rig.workflow.in_home)
                 self.assertIsNone(rig.workflow.home_axis)
                 self.assertEqual(rig.owner.threshold_g, {"x": 8.0, "y": 9.0})
-                self.assertEqual(rig.owner.back_off_dist, 5.0)
+                self.assertEqual(rig.owner.back_off_dist, BACK_OFF)
                 self.assertEqual(rig.gcode.gcode_handlers["G28"], registered)
                 self.assertEqual(safe.calls, [])
                 self.assertEqual(rig.toolhead.moves, [])
@@ -1346,7 +1353,7 @@ class HomingOverrideWorkflowTests(unittest.TestCase):
                     self.assertFalse(rig.capture_active)
                     self.assertIsNone(rig.workflow.session)
                     self.assertEqual(rig.owner.threshold_g, {"x": 8.0, "y": 9.0})
-                    self.assertEqual(rig.owner.back_off_dist, 5.0)
+                    self.assertEqual(rig.owner.back_off_dist, BACK_OFF)
                     self.assertEqual(rig.workflow.last_result["result"], "aborted")
 
     def test_active_scripts_are_rechecked_between_trials_and_manual_center_wait(self):
@@ -1378,7 +1385,7 @@ class HomingOverrideWorkflowTests(unittest.TestCase):
                     self.assertFalse(rig.capture_active)
                     self.assertIsNone(rig.workflow.session)
                     self.assertEqual(rig.owner.threshold_g, {"x": 8.0, "y": 9.0})
-                    self.assertEqual(rig.owner.back_off_dist, 5.0)
+                    self.assertEqual(rig.owner.back_off_dist, BACK_OFF)
                     self.assertEqual(rig.workflow.last_result["result"], "aborted")
 
 
@@ -1427,7 +1434,7 @@ class CalibrationTests(unittest.TestCase):
                              values[("accel_homing_model default", axis.lower() + "_threshold")])
             self.assertNotIn(("accel_homing", "XY"[1 - index].lower() + "_threshold"), values)
             self.assertEqual(rig.owner.threshold_g, {"x": 8.0, "y": 9.0})
-            self.assertEqual(rig.owner.back_off_dist, 5.0)
+            self.assertEqual(rig.owner.back_off_dist, BACK_OFF)
             self.assertEqual(rig.toolhead.position[2:], [40.0, 6.0])
             self.assertFalse(rig.capture_active)
             self.assertIsNone(rig.workflow.session)
@@ -1509,7 +1516,7 @@ class CalibrationTests(unittest.TestCase):
             with self.assertRaises(CommandError):
                 rig.calibrate()
             self.assertFalse(rig.capture_active)
-            self.assertEqual(rig.owner.back_off_dist, 5.0)
+            self.assertEqual(rig.owner.back_off_dist, BACK_OFF)
             self.assertIsNone(rig.workflow.session)
             self.assertEqual(rig.toolhead.moves, [])
 
@@ -1562,7 +1569,7 @@ class CalibrationTests(unittest.TestCase):
             rig.calibrate()
         self.assertIsNone(rig.workflow.session)
         self.assertEqual(rig.owner.threshold_g["x"], 8.0)
-        self.assertEqual(rig.owner.back_off_dist, 5.0)
+        self.assertEqual(rig.owner.back_off_dist, BACK_OFF)
         self.assertFalse(rig.capture_active)
         self.assertEqual(rig.workflow.last_result["result"], "save_failed")
 
@@ -2369,7 +2376,7 @@ class GuardTests(unittest.TestCase):
                       lambda r: r.owner.impact_sign.__setitem__("x", -1),
                       lambda r: r.owner.threshold_g.__setitem__("x", 7.0),
                       lambda r: setattr(r.owner, "homing_accel", 4000.0),
-                      lambda r: setattr(r.owner, "back_off_dist", 3.0),
+                      lambda r: setattr(r.owner, "back_off_dist", {"x": 3.0, "y": 5.0}),
                       lambda r: r.toolhead.kin.limits.__setitem__(0, (0.0, 300.0)),
                       lambda r: setattr(r, "print_state", "printing"),
                       lambda r: setattr(r, "paused", True),
@@ -2452,11 +2459,100 @@ class ModelTests(unittest.TestCase):
                            config=types.SimpleNamespace(axes_map=[(1, 1), (0, 1), (2, 1)])))):
             rig = Rig(sections=sections)
             mutate(rig)
-            with self.assertRaisesRegex(ConfigError, "does not match"):
-                rig.workflow._validate_model_connection()
+            rig.workflow._validate_model_connection()  # Startup stays usable for recalibration.
+            self.assertIn("x", rig.workflow.stale_model_axes)
+            self.assertIn("x", rig.workflow.get_status(0.)["stale_model_axes"])
+            with self.assertRaisesRegex(CommandError, "does not match.*ACCEL_HOMING_CALIBRATE AXIS=X CENTERED=1") as cm:
+                rig.workflow.check_home_axes(["x"])
+            mapped = rig.workflow.model.metadata["x"].get("impact_metric") == "mapped_axis"
+            sensor_frame = rig.workflow.stale_model_axes["x"]["key"] in ("sensor", "backend", "sensor_axes_map")
+            if mapped and sensor_frame:
+                self.assertNotIn("regular [accel_homing]", str(cm.exception))
+                self.assertIn("cannot replace it", str(cm.exception))
+            else:
+                self.assertIn("regular [accel_homing]", str(cm.exception))
             override = Rig({"x_threshold": 8.0}, sections=sections)
             mutate(override)
             override.workflow._validate_model_connection()
+            self.assertNotIn("x", override.workflow.stale_model_axes)
+
+    def test_stale_model_leaves_other_axis_usable(self):
+        calibrated = Rig()
+        calibrated.calibrate(save=0)
+        options = {key: value for (section, key), value in calibrated.configfile.saved.items()}
+        rig = Rig(sections={"printer": {"kinematics": "corexy"}, "accel_homing_model default": options})
+        rig.owner.rails_by_axis["x"].info.speed = 80.0
+        rig.workflow._validate_model_connection()
+        self.assertEqual(set(rig.workflow.stale_model_axes), {"x"})
+        with self.assertRaisesRegex(CommandError, "homing_speed_mm_s"):
+            rig.workflow.check_home_axes(["x"])
+        rig.workflow.check_home_axes(["y"])
+
+    def test_stale_model_blocks_only_ordinary_homing_of_that_axis(self):
+        calibrated = Rig()
+        calibrated.calibrate(save=0)
+        options = {key: value for (section, key), value in calibrated.configfile.saved.items()}
+        sections = {"printer": {"kinematics": "corexy"}, "accel_homing_model default": options}
+        rig = Rig(sections=sections)
+        original_helper = getattr(rig.owner, "helper", None)
+        rig.owner.helper = types.SimpleNamespace(
+            config=types.SimpleNamespace(axes_map=[(1, 1), (0, 1), (2, 1)]))
+        rig.workflow._validate_model_connection()
+        stale = rig.workflow.stale_model_axes
+        self.assertEqual(stale["x"]["key"], "sensor_axes_map")
+        self.assertEqual(rig.workflow.get_status(0.)["stale_model_axes"]["x"], stale["x"])
+        with self.assertRaisesRegex(CommandError, "sensor_axes_map"):
+            rig.workflow.check_home_axes(["x"])
+        rig.workflow.session = {"mode": "calibration"}
+        rig.workflow.in_home, rig.workflow.home_axis = True, "x"
+        rig.workflow.check_home_axes(["x"])
+        rig.workflow.session = None
+        # Revalidation clears the record once the context matches again.
+        rig.owner.helper = original_helper
+        rig.workflow._validate_model_connection()
+        self.assertEqual(rig.workflow.stale_model_axes, {})
+        # An explicit regular-section threshold is never stale and does not block homing.
+        override = Rig({"x_threshold": 8.0}, sections=sections)
+        override.owner.helper = types.SimpleNamespace(
+            config=types.SimpleNamespace(axes_map=[(1, 1), (0, 1), (2, 1)]))
+        override.workflow._validate_model_connection()
+        self.assertEqual(override.workflow.stale_model_axes, {})
+        override.workflow.check_home_axes(["x"])
+
+    def test_mapped_model_sensor_frame_mismatch_offers_only_recalibration(self):
+        calibrated = Rig()
+        calibrated.calibrate(save=0)
+        options = {key: value for (section, key), value in calibrated.configfile.saved.items()}
+        sections = {"printer": {"kinematics": "corexy"}, "accel_homing_model default": options}
+        axes_map = types.SimpleNamespace(config=types.SimpleNamespace(axes_map=[(1, 1), (0, 1), (2, 1)]))
+        rig = Rig(sections=sections)
+        self.assertEqual(rig.workflow.model.metadata["x"].get("impact_metric"), "mapped_axis")
+        rig.owner.helper = axes_map
+        rig.workflow._validate_model_connection()
+        with self.assertRaises(CommandError) as cm:
+            rig.workflow.check_home_axes(["x"])
+        message = str(cm.exception)
+        self.assertIn("ACCEL_HOMING_CALIBRATE AXIS=X CENTERED=1", message)
+        self.assertIn("cannot replace it", message)
+        self.assertNotIn("regular [accel_homing]", message)
+        speed = Rig(sections=sections)
+        speed.owner.rails_by_axis["x"].info.speed = 80.0
+        speed.workflow._validate_model_connection()
+        with self.assertRaisesRegex(CommandError, r"homing_speed_mm_s.*regular \[accel_homing\]"):
+            speed.workflow.check_home_axes(["x"])
+        # A manual threshold does not bypass the saved axis mapping after an axes_map change.
+        manual = Rig({"x_threshold": 8.0}, sections=sections)
+        manual.owner.helper = axes_map
+        # The rig's fake noise_sensor_context is static; like the real one it must follow the driver axes_map.
+        fake_context = manual.owner.noise_sensor_context
+        manual.owner.noise_sensor_context = lambda: dict(
+            fake_context(), capture_axes_map=manual.owner.helper.config.axes_map,
+            sensor_axes_map=manual.owner.helper.config.axes_map)
+        manual.workflow._validate_model_connection()
+        with self.assertRaisesRegex(CommandError, r"axis mapping sensor context changed; manually center XY and "
+                                    r"run ACCEL_HOMING_CALIBRATE AXIS=X CENTERED=1 \(a manual threshold does not "
+                                    r"replace a saved axis mapping\)"):
+            manual.workflow.check_home_axes(["x"])
 
     def test_saved_models_supply_defaults_but_manual_controls_win(self):
         sections = {"printer": {"kinematics": "corexy"},
@@ -2554,7 +2650,7 @@ class TestAndChartWorkflowTests(unittest.TestCase):
                     self.assertEqual(payloads[0]["record"]["workflow_attempt"], 1)
                     self.assertTrue(Path(result["paths"][0]["png"]).is_file())
                     self.assertEqual(rig.owner.threshold_g, {"x": 8.0, "y": 9.0})
-                    self.assertEqual(rig.owner.back_off_dist, 5.0)
+                    self.assertEqual(rig.owner.back_off_dist, BACK_OFF)
                     self.assertEqual(rig.configfile.saved, {})
                     self.assertEqual(rig.disabled, [])
                     self.assertIsNone(rig.workflow.session)
@@ -2614,7 +2710,7 @@ class TestAndChartWorkflowTests(unittest.TestCase):
                                      "aborted" if failure == "export" else "rejected")
                     self.assertEqual(rig.configfile.saved, {})
                     self.assertEqual(rig.owner.threshold_g, {"x": 8.0, "y": 9.0})
-                    self.assertEqual(rig.owner.back_off_dist, 5.0)
+                    self.assertEqual(rig.owner.back_off_dist, BACK_OFF)
                     self.assertFalse(rig.capture_active)
                     self.assertIsNone(rig.workflow.session)
 
@@ -2694,7 +2790,7 @@ class TestAndChartWorkflowTests(unittest.TestCase):
                 self.assertEqual(rig.workflow.last_result["result"], "complete")
                 self.assertEqual(rig.toolhead.position[2:], [40.0, 6.0])
                 self.assertEqual(rig.owner.threshold_g, {"x": 8.0, "y": 9.0})
-                self.assertEqual(rig.owner.back_off_dist, 5.0)
+                self.assertEqual(rig.owner.back_off_dist, BACK_OFF)
                 self.assertEqual(rig.configfile.saved, {})
                 self.assertEqual(rig.dispatched_scripts, [])
                 self.assertIsNone(rig.workflow.session)
@@ -2740,7 +2836,7 @@ class TestAndChartWorkflowTests(unittest.TestCase):
                         self.assertIsNone(rig.workflow.session)
                         self.assertEqual(rig.configfile.saved, {})
                         self.assertEqual(rig.owner.threshold_g, {"x": 8.0, "y": 9.0})
-                        self.assertEqual(rig.owner.back_off_dist, 5.0)
+                        self.assertEqual(rig.owner.back_off_dist, BACK_OFF)
                         self.assertFalse(rig.capture_active)
 
     def test_execution_failures_abort_restore_and_never_save_a_model(self):
@@ -2767,7 +2863,7 @@ class TestAndChartWorkflowTests(unittest.TestCase):
                     self.assertFalse(rig.capture_active)
                     self.assertEqual(rig.configfile.saved, {})
                     self.assertEqual(rig.owner.threshold_g, {"x": 8.0, "y": 9.0})
-                    self.assertEqual(rig.owner.back_off_dist, 5.0)
+                    self.assertEqual(rig.owner.back_off_dist, BACK_OFF)
 
     def test_retry_cancel_timeout_shutdown_and_status_use_only_console_messages(self):
         for ending in ("cancel", "timeout", "shutdown"):
@@ -2795,7 +2891,7 @@ class TestAndChartWorkflowTests(unittest.TestCase):
                 self.assertEqual(rig.configfile.saved, {})
                 self.assertIsNone(rig.workflow.session)
                 self.assertEqual(rig.owner.threshold_g, {"x": 8.0, "y": 9.0})
-                self.assertEqual(rig.owner.back_off_dist, 5.0)
+                self.assertEqual(rig.owner.back_off_dist, BACK_OFF)
                 self.assertEqual(rig.workflow._timeout(rig.reactor.now), rig.reactor.NEVER)
                 rig.workflow.cmd_CANCEL(GCmd())
                 rig.workflow.cmd_STATUS(GCmd())

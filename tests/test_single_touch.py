@@ -110,7 +110,11 @@ class PressedStartTest(unittest.TestCase):
         obj._inspect(batch(end, [(counts(-14.0), 0, counts(1.0))] + [REST] * 7))
         self.assertEqual(attempt.reason, "impact")
         obj.disarm()
-        self.assertAlmostEqual(obj.trigger_time(attempt), end / 1000.0)
+        # The crossing between the last quiet sample and the first one over the
+        # threshold, never the arm time.
+        lead = obj.onset_lead(attempt)
+        self.assertTrue(0.0 < lead <= attempt.sample_dt)
+        self.assertAlmostEqual(obj.trigger_time(attempt), end / 1000.0 - lead)
 
     def test_impact_without_any_motion_counts_as_pressed(self):
         # Steps ran for 30 ms, the toolhead never moved, then a sharp reading.

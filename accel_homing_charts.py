@@ -71,6 +71,17 @@ def _mapped_label(mapping):
         "XYZ"[mapping["source_axis"]])
 
 
+def _sample_axes(capture, record):
+    layout = capture.get("sample_layout")
+    if layout is None:
+        return "xyz"
+    _, mapping = _detector_context(record, capture)
+    if (layout != "mapped_axis_v1" or mapping is None or
+            capture.get("sample_columns") != ["time_s", "mapped_axis_g"]):
+        raise ValueError("Invalid mapped-axis sample layout or detector context")
+    return mapping["axis"]
+
+
 class CapturePaths(dict):
     """Optional public paths plus a private immutable provenance receipt."""
     __slots__ = ("_receipt",)
@@ -100,6 +111,202 @@ def _json(value):
 def _check_running(check_running):
     if check_running is not None:
         check_running()
+
+
+def _contact_timing_envelope(rows, start, end, cooperate, buckets=512):
+    """Bound a time-window trace while retaining both channels' extrema."""
+    selected = {}
+    span = max(end - start, 1.e-9)
+    for index, row in enumerate(rows):
+        if index % 1024 == 0:
+            _check_running(cooperate)
+        if not start <= row[0] <= end:
+            continue
+        bucket = min(buckets - 1, int((row[0] - start) / span * buckets))
+        item = selected.get(bucket)
+        if item is None:
+            # First, last, raw min/max and filtered min/max, in source order.
+            selected[bucket] = [index] * 6
+            continue
+        item[1] = index
+        for low, high, channel in ((2, 3, 1), (4, 5, 2)):
+            if row[channel] < rows[item[low]][channel]:
+                item[low] = index
+            if row[channel] > rows[item[high]][channel]:
+                item[high] = index
+    indices = sorted({index for item in selected.values() for index in item})
+    return [rows[index] for index in indices]
+
+
+def write_contact_timing_plot(path, rows, planner, signal, *, cooperate=None):
+    """Write a dependency-free diagnostic SVG from ordered absolute-g rows.
+
+    ``rows`` is a bounded sequence of (MCU print_time_s, abs raw g,
+    abs filtered g); filtering and timing analysis are performed by the caller.
+    Each panel retains at most 3072 source rows, independently, so a narrow
+    peak near braking is not lost to a full-seek display reduction.
+    """
+    _check_running(cooperate)
+    if len(rows) > _MAX_SAMPLES:
+        raise ValueError("Contact timing plot exceeds the sample limit")
+    previous = -math.inf
+    for index, row in enumerate(rows):
+        if index % 1024 == 0:
+            _check_running(cooperate)
+        if len(row) != 3 or not all(isinstance(value, (int, float))
+                                    and math.isfinite(value) for value in row) \
+                or row[0] < previous or min(row[1:]) < 0:
+            raise ValueError("Contact timing plot requires ordered finite absolute-g rows")
+        previous = row[0]
+
+    def number(value):
+        return float(value) if isinstance(value, (int, float)) \
+            and not isinstance(value, bool) and math.isfinite(value) else None
+
+    planner, signal = planner or {}, signal or {}
+    brake = number(planner.get("brake_start_time_s"))
+    stop = number(planner.get("stop_request_observed_time_s"))
+    window = signal.get("brake_window") or {}
+    peak_time = number(window.get("filtered_peak_time_s"))
+    peak_g = number(window.get("filtered_peak_g"))
+    delta_ms = number(window.get("peak_minus_brake_ms"))
+    peak_available = peak_time is not None and peak_g is not None and peak_g >= 0
+    if brake is None or not peak_available:
+        delta_ms = None
+    phases = {"acceleration": "#dbeafe", "cruise": "#dcfce7", "braking": "#ffedd5"}
+    segments = []
+    for segment in planner.get("segments") or []:
+        start, end = number(segment.get("start_time_s")), number(segment.get("end_time_s"))
+        if segment.get("phase") in phases and start is not None and end is not None and end >= start:
+            segments.append((segment["phase"], start, end))
+    bounds = [value for _, start, end in segments for value in (start, end)]
+    if rows:
+        bounds.extend((rows[0][0], rows[-1][0]))
+    bounds.extend(value for value in (brake, stop) if value is not None)
+    if peak_available:
+        bounds.append(peak_time)
+    full_start, full_end = (min(bounds), max(bounds)) if bounds else (0., 1.)
+    if full_end <= full_start:
+        full_start, full_end = full_start - .001, full_end + .001
+    zoom_start, zoom_end = number(window.get("start_time_s")), number(window.get("end_time_s"))
+    if brake is not None:
+        if zoom_start is None or zoom_end is None or not zoom_start < zoom_end:
+            zoom_start, zoom_end = brake - .1, brake + .1
+        zoom_start, zoom_end = min(zoom_start, brake), max(zoom_end, brake)
+        if peak_available:
+            zoom_start, zoom_end = min(zoom_start, peak_time - .005), max(zoom_end, peak_time + .005)
+    else:
+        zoom_start, zoom_end = full_start, full_end
+
+    parts = ['<svg xmlns="http://www.w3.org/2000/svg" width="1100" height="830" '
+             'viewBox="0 0 1100 830" role="img">',
+             '<title>Single-contact signal and scheduled motion timing</title>',
+             '<desc>Absolute mapped-axis acceleration, full seek and brake-window zoom. '
+             'Scheduled deceleration, stop request and physical contact are distinct.</desc>',
+             '<rect width="1100" height="830" fill="white"/>',
+             '<g font-family="sans-serif" font-size="13" fill="#172033">']
+
+    def text_at(x, y, text, extra=""):
+        # All labels are fixed text or numeric values; no caller-provided XML.
+        parts.append('<text x="%.2f" y="%.2f" %s>%s</text>' % (x, y, extra, text))
+
+    def line(x1, y1, x2, y2, color, extra=""):
+        parts.append('<line x1="%.2f" y1="%.2f" x2="%.2f" y2="%.2f" '
+                     'stroke="%s" %s/>' % (x1, y1, x2, y2, color, extra))
+
+    text_at(72, 32, "Single-contact signal and scheduled motion timing", 'font-size="21" font-weight="bold"')
+    settings = signal.get("filter") or {}
+    frequency, q = number(settings.get("frequency_hz")), number(settings.get("q"))
+    profile_label = ("Disabled filter (raw mapped component)" if settings.get("type") == "disabled" else
+                     "Notch %.6g Hz, Q=%.6g" % (frequency, q) if frequency is not None and q is not None else
+                     "Profile unavailable")
+    role = ("Recorded live detector replay" if signal.get("analysis_role") == "actual_candidate_replay" else
+            "Historical diagnostic replay" if signal.get("analysis_role") == "historical_fixed_200Hz_Q5_diagnostic_only" else
+            "Diagnostic replay")
+    text_at(72, 56, "%s: %s. Absolute mapped-axis acceleration in g." % (role, profile_label))
+    if delta_ms is not None:
+        text_at(72, 80, "Window filtered peak %.4g g; peak - scheduled brake = %+.3f ms." % (peak_g, delta_ms))
+    else:
+        text_at(72, 80, "Peak-to-scheduled-brake timing unavailable; see contact-timing.json for missing evidence.")
+    for index, (phase, color) in enumerate(phases.items()):
+        x = 72 + index * 155
+        parts.append('<rect x="%d" y="98" width="14" height="14" fill="%s"/>' % (x, color))
+        text_at(x + 20, 110, phase.capitalize())
+    line(560, 105, 590, 105, "#7c8798", 'stroke-width="1.5"')
+    text_at(598, 110, "Raw")
+    line(670, 105, 700, 105, "#1758ba", 'stroke-width="1.6"')
+    text_at(708, 110, profile_label)
+    line(72, 132, 100, 132, "#9a4d00", 'stroke-width="2" stroke-dasharray="6 4"')
+    text_at(108, 137, "Scheduled brake start")
+    if stop is not None:
+        line(340, 132, 368, 132, "#b42330", 'stroke-width="2" stroke-dasharray="3 4"')
+        text_at(376, 137, "Stop request observed after dispatch")
+
+    for panel, (title, start, end, top) in enumerate((
+            ("Full scheduled seek and capture", full_start, full_end, 190),
+            ("Zoom near scheduled brake" if brake is not None else "Brake zoom unavailable",
+             zoom_start, zoom_end, 480))):
+        _check_running(cooperate)
+        trace = _contact_timing_envelope(rows, start, end, cooperate)
+        width, height, left = 950., 190., 84.
+        bottom = top + height
+        ymax = max((max(row[1:]) for row in trace), default=.001)
+        if peak_available and start <= peak_time <= end:
+            ymax = max(ymax, peak_g)
+        ymax = max(.001, ymax) * 1.1
+        xcoord = lambda value: left + (value - start) / (end - start) * width
+        ycoord = lambda value: bottom - value / ymax * height
+        text_at(left, top - 15, title, 'font-size="16" font-weight="bold"')
+        for phase, phase_start, phase_end in segments:
+            lo, hi = max(start, phase_start), min(end, phase_end)
+            if hi > lo:
+                parts.append('<rect class="phase-%s" x="%.2f" y="%d" width="%.2f" height="%d" '
+                             'fill="%s"/>' % (phase, xcoord(lo), top, xcoord(hi) - xcoord(lo), height, phases[phase]))
+        for tick in range(5):
+            value = ymax * tick / 4
+            line(left, ycoord(value), left + width, ycoord(value), "#d5dbe4")
+            text_at(left - 10, ycoord(value) + 4, "%.3g" % value, 'text-anchor="end"')
+        for tick in range(6):
+            value = start + (end - start) * tick / 5
+            display = (value - brake) * 1000 if panel and brake is not None else value
+            text_at(xcoord(value), bottom + 22, "%+.1f" % display if panel and brake is not None
+                    else "%.4f" % display, 'text-anchor="middle"')
+        line(left, top, left, bottom, "#6b7280")
+        line(left, bottom, left + width, bottom, "#6b7280")
+        text_at(left - 38, top - 15, "g")
+        text_at(left + width / 2, bottom + 46,
+                "Time relative to scheduled brake start (ms)" if panel and brake is not None
+                else "MCU print_time (s)", 'text-anchor="middle"')
+        for channel, color, name in ((1, "#7c8798", "raw"), (2, "#1758ba", "filtered")):
+            points = []
+            for index, row in enumerate(trace):
+                if index % 512 == 0:
+                    _check_running(cooperate)
+                points.append("%.3f,%.3f" % (xcoord(row[0]), ycoord(row[channel])))
+            if points:
+                parts.append('<polyline class="%s-signal" points="%s" fill="none" stroke="%s" '
+                             'stroke-width="1.3"/>' % (name, " ".join(points), color))
+            if len(points) == 1:
+                parts.append('<circle cx="%.3f" cy="%.3f" r="2" fill="%s"/>' %
+                             (xcoord(trace[0][0]), ycoord(trace[0][channel]), color))
+        for value, name, color, pattern in ((brake, "scheduled-brake", "#9a4d00", "6 4"),
+                                             (stop, "stop-request-observed", "#b42330", "3 4")):
+            if value is not None and start <= value <= end:
+                line(xcoord(value), top, xcoord(value), bottom, color,
+                     'class="%s" stroke-width="2" stroke-dasharray="%s"' % (name, pattern))
+        if peak_available and start <= peak_time <= end:
+            parts.append('<circle class="window-filtered-peak" cx="%.3f" cy="%.3f" r="4" '
+                         'fill="#1758ba" stroke="white"/>' % (xcoord(peak_time), ycoord(peak_g)))
+        if not trace:
+            text_at(left + width / 2, top + height / 2, "No sensor samples in this interval",
+                    'text-anchor="middle"')
+    text_at(72, 753, "Phase shading and the brake marker describe the scheduled trajectory, not a measured mechanical stop.")
+    text_at(72, 775, "A stop-request marker is observed after dispatch. A signal peak alone does not verify physical contact.")
+    text_at(72, 797, "Each view preserves raw and filtered extrema during display reduction; full samples remain in the diagnostic ZIP.")
+    parts.append("</g></svg>")
+    _check_running(cooperate)
+    Path(path).write_text("\n".join(parts), encoding="utf-8")
+    return str(path)
 
 
 def _check_png(data, decode_pixels=True):
@@ -308,6 +515,15 @@ def write_axis_mapping_failure(directory, axis, passes, diagnostic, renderer=Non
     return paths
 
 
+def write_notch_auto(directory, run_id, axis, analysis, renderer=None, check_running=None, simulated=False):
+    _identity(run_id, axis)
+    clock = _clock()
+    payload = {"kind": "notch_auto", "axis": axis, "analysis": analysis,
+               "simulated": bool(simulated), **clock}
+    data = (renderer or PNGRenderer()).render(payload, check_running=check_running)
+    return {"png": _publish(directory, "Accel Homing AUTO " + axis.upper(), clock, data, check_running)}
+
+
 def _clock():
     instant = datetime.datetime.now(datetime.timezone.utc)
     local = instant.astimezone()
@@ -332,14 +548,14 @@ def _envelope(samples, buckets=512, max_points=None):
                  _MAX_CAPTURE_TRACE_POINTS if max_points is None else max_points)
     if len(samples) <= budget:
         return tuple(tuple(row) for row in samples)
-    # Two endpoints and three selections per XYZ component fit in 11 rows.
-    buckets = max(1, budget // 11)
+    channels = range(1, len(samples[0]))
+    buckets = max(1, budget // (2 + 3 * len(channels)))
     stride = max(1, int(math.ceil(len(samples) / float(buckets))))
     result = []
     for offset in range(0, len(samples), stride):
         bucket = samples[offset:offset + stride]
         chosen = {0, len(bucket) - 1}
-        for channel in (1, 2, 3):
+        for channel in channels:
             chosen.update((min(range(len(bucket)), key=lambda i: bucket[i][channel]),
                            max(range(len(bucket)), key=lambda i: bucket[i][channel]),
                            min(range(len(bucket)), key=lambda i: abs(bucket[i][channel]))))
@@ -350,7 +566,7 @@ def _envelope(samples, buckets=512, max_points=None):
 _RANGE_FIELDS = ("amplitude_limited", "excess_amplitude_unknown", "peak_semantics",
                  "native_clip_decode", "range_limit_axis_values", "clipped_axis_values",
                  "range_limit_axis_counts", "clipped_axis_counts", "range_limit_axis_values_xyz",
-                 "signal_scope")
+                 "signal_scope", "selected_sensor_axis")
 
 
 def _range_metadata(capture, record, scope="capture"):
@@ -472,9 +688,11 @@ def _capture_data(capture, record):
     samples = capture.get("samples", ())
     if not isinstance(samples, (tuple, list)) or not 2 <= len(samples) <= _MAX_SAMPLES:
         raise ValueError("No bounded accelerometer capture for this home")
+    axes = _sample_axes(capture, record)
+    width = len(axes) + 1
     previous = None
     for sample in samples:
-        if not isinstance(sample, (tuple, list)) or len(sample) != 4 \
+        if not isinstance(sample, (tuple, list)) or len(sample) != width \
                 or not all(_finite(value) for value in sample) \
                 or (previous is not None and sample[0] <= previous):
             raise ValueError("Invalid or non-increasing accelerometer sample")
@@ -485,21 +703,48 @@ def _capture_data(capture, record):
         quiet = [row for row in samples if row[0] < arm]
         if not quiet:
             raise ValueError("No pre-arm baseline for measured acceleration")
-        baseline = tuple(math.fsum(row[index] for row in quiet) / len(quiet) for index in (1, 2, 3))
-    if not isinstance(baseline, (tuple, list)) or len(baseline) != 3 \
+        baseline = tuple(math.fsum(row[index] for row in quiet) / len(quiet) for index in range(1, width))
+    elif len(axes) == 1:
+        baseline = (baseline,)
+    if not isinstance(baseline, (tuple, list)) or len(baseline) != len(axes) \
             or not all(_finite(value) for value in baseline):
         raise ValueError("Invalid accelerometer baseline")
-    delta = [(row[0] - samples[0][0],) + tuple(row[i + 1] - baseline[i] for i in range(3))
+    delta = [(row[0] - samples[0][0],) + tuple(value - offset for value, offset in zip(row[1:], baseline))
              for row in samples]
+    filter_metadata = capture.get("signal_filter", {"type": "disabled"})
+    extra = {}
+    if filter_metadata.get("type") != "disabled":
+        filtered = capture.get("filtered_samples")
+        start_index = filter_metadata.get("first_sample_index")
+        if (type(start_index) is not int or not 0 <= start_index < len(samples)
+                or filter_metadata.get("first_sample_matches") != 1
+                or not isinstance(filtered, (tuple, list)) or len(filtered) != len(samples) - start_index
+                or not filtered
+                or any(len(row) != width or not all(_finite(value) for value in row)
+                       or row[0] != samples[start_index + index][0] for index, row in enumerate(filtered))):
+            raise ValueError("Notch chart lacks its complete filtered capture and start identity")
+        origin = filtered[0][0]
+        raw_delta = [(row[0] - origin,) + tuple(value - offset for value, offset in zip(row[1:], baseline))
+                     for row in samples]
+        extra = {"signal_filter": filter_metadata, "raw_sample_count": len(samples),
+                 "raw_first_sample_time_s": samples[0][0], "raw_trace": _envelope(raw_delta, 64),
+                 "trace_metric": ("causal mapped-axis notch after baseline subtraction" if len(axes) == 1 else
+                                  "independent causal stream-channel notches after baseline subtraction; begins at first armed sample")}
+        samples = filtered
+        delta = [(row[0] - origin,) + tuple(row[1:]) for row in filtered]
     metadata = {"sample_count": len(samples), "baseline_g": list(baseline),
                 "first_sample_time_s": samples[0][0], "last_sample_time_s": samples[-1][0],
                 "absolute_peak_g": {axis: max(abs(row[index]) for row in delta)
-                                    for index, axis in enumerate("xyz", 1)}}
+                                    for index, axis in enumerate(axes, 1)}}
+    if len(axes) == 1:
+        metadata.update(sample_layout=capture["sample_layout"], sample_columns=capture["sample_columns"],
+                        baseline_g=baseline[0])
     metric, mapping = _detector_context(record, capture)
     if metric is not None:
         metadata["impact_metric"] = metric
     if mapping is not None:
         metadata.update(axis_mapping=mapping, coordinate_frame="configured_sensor_stream")
+    metadata.update(extra)
     metadata.update(_range_metadata(capture, record))
     _json(record)
     return _envelope(delta), metadata
@@ -634,24 +879,28 @@ def _prepared_capture(prepared):
             or record.get("workflow_attempt") != receipt.iteration):
         raise ValueError("Deferred capture metadata does not match its receipt")
     trace = receipt.trace
-    if (not isinstance(trace, tuple) or not 2 <= len(trace) <= _MAX_CAPTURE_TRACE_POINTS
-            or any(not isinstance(row, tuple) or len(row) != 4
+    axes = _sample_axes(metadata, record)
+    filtered = metadata.get("signal_filter", {}).get("type", "disabled") != "disabled"
+    if (not isinstance(trace, tuple) or not (1 if filtered else 2) <= len(trace) <= _MAX_CAPTURE_TRACE_POINTS
+            or any(not isinstance(row, tuple) or len(row) != 1 + len(axes)
                    or not all(_finite(value) for value in row) for row in trace)
             or any(first[0] >= second[0] for first, second in zip(trace, trace[1:]))
             or trace[0][0] != 0.0):
         raise ValueError("Invalid deferred capture display trace")
     count = metadata.get("sample_count")
     baseline, peaks = metadata.get("baseline_g"), metadata.get("absolute_peak_g")
+    if len(axes) == 1:
+        baseline = [baseline]
     first, last = metadata.get("first_sample_time_s"), metadata.get("last_sample_time_s")
     if (type(count) is not int or not len(trace) <= count <= _MAX_SAMPLES
-            or not isinstance(baseline, list) or len(baseline) != 3
+            or not isinstance(baseline, list) or len(baseline) != len(axes)
             or not all(_finite(value) for value in baseline)
-            or not _finite(first) or not _finite(last) or last <= first
+            or not _finite(first) or not _finite(last) or last < first or (last == first and not filtered)
             or not math.isclose(trace[-1][0], last - first, rel_tol=1e-12, abs_tol=1e-9)
-            or not isinstance(peaks, dict) or set(peaks) != set("xyz")
+            or not isinstance(peaks, dict) or set(peaks) != set(axes)
             or any(not _finite(peaks[axis]) or not math.isclose(
                 peaks[axis], max(abs(row[index]) for row in trace), rel_tol=1e-12, abs_tol=1e-12)
-                   for index, axis in enumerate("xyz", 1))):
+                   for index, axis in enumerate(axes, 1))):
         raise ValueError("Deferred capture measurements do not match its trace")
     _detector_context(record, metadata, receipt.axis)
     return receipt, record, metadata
@@ -800,6 +1049,9 @@ def write_noise_capture(directory, run_id, iteration, capture, record, simulated
     samples, baseline, delta = _validate_noise_capture(run_id, iteration, capture, record)
     elapsed = [(row[0] - samples[0][0], *row[1:]) for row in delta]
     metadata = {"sample_count": len(samples), "baseline_g": list(baseline)}
+    if capture.get("sample_layout") == "mapped_axis_v1":
+        metadata.update(sample_layout=capture["sample_layout"], sample_columns=capture["sample_columns"],
+                        impact_metric="mapped_axis", axis_mapping=capture["axis_mapping"], baseline_g=baseline[0])
     metadata.update(_range_metadata(capture, record, "noise_window"))
     receipt = _Receipt("noise", run_id, None, iteration, _json(record), _json(metadata),
                        _envelope(elapsed), None, None, bool(simulated))
@@ -843,7 +1095,8 @@ def prepare_noise(run_id, iterations, recommendation, result, reason=None, simul
             raise ValueError("Stationary noise windows overlap or repeat earlier samples")
         previous_end = record["last_sample_time_s"]
         current = _json({key: record.get(key) for key in
-                         ("sensor", "backend", "axis_context", "full_scale_g", "sensor_context")})
+                         ("sensor", "backend", "axis_context", "full_scale_g", "sensor_context",
+                          "noise_metric", "axis_mapping")})
         if context is not None and current != context:
             raise ValueError("Stationary noise sensor context changed between windows")
         context = current
@@ -891,8 +1144,13 @@ def beta_motion_statistics(capture, record):
     segments = record.get("segments")
     if not isinstance(segments, (tuple, list)) or not segments:
         raise ValueError("Beta moving noise requires actual planner segments")
-    delta = [tuple(row[index + 1] - baseline[index] for index in range(3)) for row in samples]
-    magnitude = [math.sqrt(sum(value * value for value in row)) for row in delta]
+    axes = _sample_axes(capture, record)
+    component = len(axes) == 1
+    baseline = (baseline,) if component else baseline
+    delta = [tuple(value - offset for value, offset in zip(row[1:], baseline)) for row in samples]
+    magnitude = ([abs(row[0]) for row in delta] if component else
+                 [math.sqrt(sum(value * value for value in row)) for row in delta])
+    peak_key = "axis_peak_g" if component else "magnitude_peak_g"
     if not all(_finite(value) for value in magnitude):
         raise ValueError("Beta moving magnitudes must be finite")
     seed_indices, phase_indices, phases, previous_end = set(), set(), [], None
@@ -913,11 +1171,11 @@ def beta_motion_statistics(capture, record):
             seed_indices.update(indices)
         peak = max(indices, key=lambda index: magnitude[index]) if indices else None
         phases.append({**segment, "seed_eligible": eligible, "sample_count": len(indices),
-                       "magnitude_peak_g": None if peak is None else magnitude[peak],
+                       peak_key: None if peak is None else magnitude[peak],
                        "peak_time_s": None if peak is None else samples[peak][0],
                        "axis_absolute_peak_g": None if not indices else
                            {axis: max(abs(delta[index][channel]) for index in indices)
-                            for channel, axis in enumerate("xyz")}})
+                            for channel, axis in enumerate(axes)}})
     if not seed_indices:
         raise ValueError("Beta moving capture has no startup/acceleration/cruise samples")
     peak = max(seed_indices, key=lambda index: magnitude[index])
@@ -926,11 +1184,13 @@ def beta_motion_statistics(capture, record):
               "first_sample_time_s": samples[0][0], "last_sample_time_s": samples[-1][0],
               "seed_phases": ["startup", "acceleration", "cruise"],
               "excluded_seed_phases": ["braking", "return"],
-              "seed_sample_count": len(seed_indices), "seed_magnitude_peak_g": magnitude[peak],
+              "seed_sample_count": len(seed_indices), "seed_" + peak_key: magnitude[peak],
               "seed_peak_time_s": samples[peak][0],
-              "all_phase_magnitude_peak_g": max(magnitude[index] for index in phase_indices),
+              "all_phase_" + peak_key: magnitude[phase_peak],
               "all_phase_peak_time_s": samples[phase_peak][0],
-              "capture_magnitude_peak_g": max(magnitude), "phases": phases}
+              "capture_" + peak_key: max(magnitude), "phases": phases}
+    if component:
+        result.update(axis=axes, impact_metric="mapped_axis")
     _json(result)
     return result
 
@@ -1177,8 +1437,8 @@ def _noise_identity(run_id, iteration):
         raise ValueError("Invalid stationary noise iteration")
     return "accel_homing_noise_%s_i%02d" % (run_id, iteration)
 
-def _noise_vector(value, label):
-    if not isinstance(value, dict) or set(value) != set("xyz") \
+def _noise_vector(value, label, axes="xyz"):
+    if not isinstance(value, dict) or set(value) != set(axes) \
             or not all(_finite(number) for number in value.values()):
         raise ValueError("Invalid stationary noise %s" % label)
     return value
@@ -1199,16 +1459,20 @@ def _check_noise_record(run_id, iteration, record):
             or not _same_noise_number(record["duration_s"],
                                       record["last_sample_time_s"] - record["first_sample_time_s"]):
         raise ValueError("Stationary noise record is not a complete current-run window")
+    metric, mapping = _detector_context(record)
+    scalar = record.get("noise_metric") == "raw_mapped_axis_starting_heuristic"
+    if scalar and (mapping is None or "noise_magnitude_peak_g" in record):
+        raise ValueError("Mapped noise needs a selected axis and component statistics")
+    axes = mapping["axis"] if scalar else "xyz"
     for key in ("baseline_g", "noise_peak_g", "noise_peak_to_peak_g", "noise_rms_g"):
-        vector = _noise_vector(record.get(key), key)
+        vector = _noise_vector(record.get(key), key, axes)
         if key != "baseline_g" and any(value < 0 for value in vector.values()):
             raise ValueError("Stationary noise magnitudes must not be negative")
     if "noise_magnitude_peak_g" in record and (
             not _finite(record["noise_magnitude_peak_g"]) or record["noise_magnitude_peak_g"] < 0):
         raise ValueError("Invalid stationary XYZ-magnitude noise peak")
-    metric, mapping = _detector_context(record)
     if mapping is not None and not _same_noise_number(
-            record.get("noise_axis_peak_g"), record["noise_peak_g"]["xyz"[mapping["source_axis"]]]):
+            record.get("noise_axis_peak_g"), record["noise_peak_g"][axes if scalar else "xyz"[mapping["source_axis"]]]):
         raise ValueError("Mapped-axis noise peak does not match the selected source component")
     for key in ("sensor", "backend", "axis_context"):
         if not isinstance(record.get(key), str) or not record[key] or len(record[key]) > 400:
@@ -1226,9 +1490,12 @@ def _validate_noise_capture(run_id, iteration, capture, record):
     samples = capture.get("samples", ())
     if not isinstance(samples, (list, tuple)) or len(samples) != record["sample_count"]:
         raise ValueError("Stationary noise capture count does not match its record")
+    axes = _sample_axes(capture, record)
+    if set(axes) != set(record["baseline_g"]):
+        raise ValueError("Stationary noise capture axes do not match its statistics")
     previous = None
     for sample in samples:
-        if not isinstance(sample, (list, tuple)) or len(sample) != 4 \
+        if not isinstance(sample, (list, tuple)) or len(sample) != len(axes) + 1 \
                 or not all(_finite(value) for value in sample) \
                 or (previous is not None and sample[0] <= previous):
             raise ValueError("Invalid stationary noise accelerometer samples")
@@ -1237,15 +1504,17 @@ def _validate_noise_capture(run_id, iteration, capture, record):
             or not _same_noise_number(samples[-1][0], record["last_sample_time_s"]):
         raise ValueError("Stationary noise sample times do not match their record")
     baseline = tuple(math.fsum(sample[index] for sample in samples) / len(samples)
-                     for index in (1, 2, 3))
+                     for index in range(1, len(axes) + 1))
     supplied = capture.get("baseline_g")
-    if not isinstance(supplied, (list, tuple)) or len(supplied) != 3 \
+    if len(axes) == 1:
+        supplied = (supplied,)
+    if not isinstance(supplied, (list, tuple)) or len(supplied) != len(axes) \
             or not all(_same_noise_number(value, supplied[index])
                        for index, value in enumerate(baseline)):
         raise ValueError("Stationary noise capture must use its full-window mean")
-    delta = [(sample[0],) + tuple(sample[index + 1] - baseline[index] for index in range(3))
+    delta = [(sample[0],) + tuple(value - offset for value, offset in zip(sample[1:], baseline))
              for sample in samples]
-    for index, axis in enumerate("xyz", 1):
+    for index, axis in enumerate(axes, 1):
         values = [sample[index] for sample in delta]
         computed = {"baseline_g": baseline[index - 1],
                     "noise_peak_g": max(abs(value) for value in values),
@@ -1272,24 +1541,29 @@ def _validate_noise_recommendation(recommendation, iterations):
     limit = recommendation.get("threshold_limit_g")
     if limit is not None and (not _finite(limit) or limit <= 0):
         raise ValueError("Invalid stationary noise candidate ceiling")
-    observed = _noise_vector(recommendation.get("noise_peak_g"), "maximum peak")
+    first = iterations[0]["record"]
+    axes = "".join(first["noise_peak_g"]) if len(first["noise_peak_g"]) == 1 else "xyz"
+    candidate_axes = axes if len(axes) == 1 else "xy"
+    if len(axes) == 1 and _detector_context(recommendation) != _detector_context(first):
+        raise ValueError("Stationary noise recommendation does not match the measured axis")
+    observed = _noise_vector(recommendation.get("noise_peak_g"), "maximum peak", axes)
     candidates = recommendation.get("start_threshold_g")
-    if not isinstance(candidates, dict) or set(candidates) != set("xy"):
+    if not isinstance(candidates, dict) or set(candidates) != set(candidate_axes):
         raise ValueError("Invalid stationary noise axis candidates")
-    for axis in "xyz":
+    for axis in axes:
         if not _same_noise_number(observed[axis], max(item["record"]["noise_peak_g"][axis]
                                                      for item in iterations)):
             raise ValueError("Stationary noise recommendation peak does not match its windows")
     if limit is None:
         if any(item["record"]["full_scale_g"] is not None for item in iterations) \
-                or candidates != {"x": None, "y": None} \
-                or recommendation.get("unavailable_axes") != ["x", "y"]:
+                or candidates != dict.fromkeys(candidate_axes) \
+                or recommendation.get("unavailable_axes") != list(candidate_axes):
             raise ValueError("Unknown sensor range cannot supply a stationary noise calibration candidate")
         json.dumps(recommendation, allow_nan=False)
         return
     unavailable = []
     start, step = recommendation["configured_start_g"], recommendation["candidate_step_g"]
-    for axis in "xy":
+    for axis in candidate_axes:
         minimum = max(start, observed[axis] * 1.2, observed[axis] + 0.1)
         candidate = start + max(0, math.ceil((minimum - start) / step)) * step
         if not _finite(candidate) or candidate > limit:
@@ -1416,6 +1690,8 @@ def _worker_main(source, target, dependency_directory):
             _plot_beta(figure, payload)
         elif kind == "axis_mapping_failure":
             _plot_axis_mapping_failure(figure, payload)
+        elif kind == "notch_auto":
+            _plot_notch_auto(figure, payload)
         else:
             raise ValueError("Unknown PNG chart render kind")
         canvas.print_png(target, metadata={
@@ -1436,6 +1712,60 @@ def _title(figure, payload, title):
     if payload.get("simulated"):
         title = "SIMULATED / NOT PRINTER MEASUREMENT\n" + title
     figure.suptitle("%s\n%s" % (title, payload["timestamp"]), fontsize=12)
+
+
+def _plot_notch_auto(figure, payload):
+    from matplotlib.ticker import FuncFormatter
+    report = payload["analysis"]
+    plot_data = report.get("plot", {})
+    _metric, mapping = _detector_context(report, plot_data, payload["axis"])
+    component = _mapped_label(mapping) if mapping is not None else "XYZ"
+    _title(figure, payload, "AUTO notch %s: %s, selected threshold %s g" %
+           (payload["axis"].upper(), report.get("decision"), _number(report.get("threshold_g"), 5)))
+    axes = figure.subplots(3, 1)
+    spectra, motion, timing = axes
+    for index, item in enumerate(plot_data.get("spectra", []), 1):
+        label = "Stroke %d (%s)" % (index, item["role"])
+        frequencies = item["frequency_hz"]
+        spectra.semilogy(frequencies, [max(1e-15, v) for v in item["raw_power_g2_hz"]], linewidth=.8,
+                         label=label + " raw")
+        spectra.semilogy(frequencies, [max(1e-15, v) for v in item["filtered_power_g2_hz"]], linewidth=.8,
+                         linestyle="--", label=label + " candidate")
+    frequency = plot_data.get("profile", {}).get("frequency_hz")
+    if _finite(frequency):
+        spectra.axvline(frequency, color="#333333", linestyle=":", label="Candidate %.5g Hz, Q %s" %
+                        (frequency, _number(plot_data["profile"].get("q"), 4)))
+    spectra.set(xlabel="Frequency (Hz)",
+                ylabel="Mapped signed component PSD (g²/Hz)" if mapping is not None else "Signed XYZ summed PSD (g²/Hz)",
+                title="Independent commanded cruise: " + component)
+    spectra.yaxis.set_major_formatter(FuncFormatter(lambda value, position: "%.0e" % value))
+    spectra.legend(fontsize=6, ncol=2)
+    traces = plot_data.get("traces", [])
+    moving = next((item for item in traces if item.get("kind") == "motion" and item.get("role") == "holdout"), None)
+    if moving:
+        origin = moving["time_s"][0]
+        times = [t - origin for t in moving["time_s"]]
+        motion.plot(times, moving["raw_magnitude_g"], linewidth=.8, label="Held-out moving trace: raw")
+        motion.plot(times, moving["filtered_magnitude_g"], linewidth=.8, label="Held-out moving trace: candidate")
+        if _finite(moving.get("threshold_g")):
+            motion.axhline(moving["threshold_g"], linestyle=":", color="#333333", label="Evaluated candidate threshold")
+    motion.set(xlabel="Time from virtual arm (s)",
+               ylabel="Mapped component magnitude (g)" if mapping is not None else "XYZ magnitude (g)",
+               title="Causal state starts at commanded acceleration: " + component)
+    motion.legend(fontsize=7)
+    homes = [item for item in traces if item.get("kind") == "home"]
+    for index, item in enumerate(homes, 1):
+        crossing, reference = item.get("filtered_crossing_time_s"), item.get("reference_stop_time_s")
+        if _finite(crossing) and _finite(reference):
+            timing.plot(index, (crossing - reference) * 1000., "o", color="#1769aa" if item["role"] == "train" else "#d17b00")
+        else:
+            timing.annotate("no crossing", (index, 0), rotation=45, fontsize=6)
+    timing.axhline(0., color="#333333", linestyle=":")
+    timing.set(xlabel="Reference home (1–6 train; 7–10 held out)", ylabel="Candidate crossing minus raw stop (ms)")
+    for axis in axes:
+        axis.grid(alpha=.2)
+    _finish_layout(figure, "Candidate replay ends at the original raw trigger. Reference stops are commanded/plausible, not verified contact. "
+                   + str(plot_data.get("description", "")))
 
 
 def _number(value, significant=3):
@@ -1479,6 +1809,11 @@ def _absolute_limits(axis):
 
 
 def _traces(axis, trace, alpha=1.0, labels=True, mapping=None):
+    if mapping is not None and trace and len(trace[0]) == 2:
+        axis.plot([row[0] for row in trace], [abs(row[1]) for row in trace],
+                  color={"x": "red", "y": "green"}[mapping["axis"]], linewidth=1.2,
+                  alpha=alpha, label=_mapped_label(mapping) if labels else None)
+        return
     for index, (letter, color) in enumerate(zip("XYZ", ("red", "green", "blue")), 1):
         selected = mapping is not None and index == mapping["source_axis"] + 1
         name = (_mapped_label(mapping) if selected else "Stream %s (diagnostic)" % letter) \
@@ -1508,10 +1843,22 @@ def _plot_capture(figure, payload):
     _axes_style(axis)
     _traces(axis, trace, mapping=mapping)
     vector = metric == "xyz_magnitude"
-    magnitude = [(row[0], math.sqrt(sum(value * value for value in row[1:4]))) for row in trace]
     if vector:
+        magnitude = [(row[0], math.sqrt(sum(value * value for value in row[1:4]))) for row in trace]
         axis.plot([row[0] for row in magnitude], [row[1] for row in magnitude],
                   linewidth=1.2, label="XYZ magnitude")
+    raw_trace = captured.get("raw_trace")
+    scalar = captured.get("sample_layout") == "mapped_axis_v1"
+    channel = (1 if scalar else mapping["source_axis"] + 1 if mapping is not None else
+               {"x": 1, "y": 2}[payload["axis"]])
+    if raw_trace:
+        axis.plot([row[0] for row in raw_trace],
+                  [abs(row[channel]) if mapping is not None else
+                   math.sqrt(sum(value * value for value in row[1:4])) for row in raw_trace],
+                  color="#777777", alpha=.55, linewidth=.7, label="Raw mapped-axis magnitude" if mapping is not None else "Raw XYZ magnitude")
+        settings = captured["signal_filter"]
+        axis.set_title("Causal notch %.6g Hz / Q %.6g / sample rate %.6g Hz" %
+                       (settings["frequency_hz"], settings["q"], settings["sample_rate_hz"]), fontsize=9)
     _threshold(axis, record, mapping=mapping, metric=metric)
     onset = record.get("onset_time_s", record.get("onset_time"))
     elapsed = None
@@ -1521,7 +1868,6 @@ def _plot_capture(figure, payload):
             axis.axvline(elapsed, color="#5e4c77", linestyle=":", linewidth=1.1, label="Detected onset")
         else:
             elapsed = None
-    channel = mapping["source_axis"] + 1 if mapping is not None else {"x": 1, "y": 2}[payload["axis"]]
     peak = (max(magnitude, key=lambda row: row[1]) if vector else
             max(trace, key=lambda row: abs(row[channel])))
     peak_value = peak[1] if vector else abs(peak[channel])
@@ -1539,7 +1885,10 @@ def _plot_capture(figure, payload):
                             _number(peak_value))] + _range_observation_lines(range_summary))
     _absolute_limits(axis)
     axis.legend(loc="best", fontsize=8)
-    _finish_layout(figure, "Absolute components after stationary-baseline subtraction. Commanded travel is not physical stop accuracy.")
+    _finish_layout(figure, ("Mapped-axis acceleration after resting-offset subtraction. " if scalar else
+                            "Notch components and magnitude after resting-offset subtraction; raw magnitude shown in gray. "
+                           if raw_trace else "Absolute components after stationary-baseline subtraction. ")
+                   + "Commanded travel is not physical stop accuracy.")
 
 
 def _plot_beta(figure, payload):
@@ -1684,7 +2033,13 @@ def _plot_accuracy(figure, payload):
         raise ValueError("Accuracy detector metric or axis mapping changed during the measured run")
     metric, mapping = contexts[0] if contexts else (None, None)
     vector = metric == "xyz_magnitude"
-    axes = figure.subplots(5 if vector else 4, 1)
+    layouts = {capture.get("sample_layout") for capture in payload.get("captures", [])}
+    if len(layouts) > 1:
+        raise ValueError("Accuracy sample layout changed during the measured run")
+    scalar = layouts == {"mapped_axis_v1"}
+    letters = payload["axis"].upper() if scalar else "XYZ"
+    colors = {"X": "red", "Y": "green", "Z": "blue"}
+    axes = figure.subplots(1 + len(letters) + int(vector), 1)
     travel = axes[0]
     _axes_style(travel, "Travel (mm)", zero=False)
     travel.set_xlabel("Accepted measured home")
@@ -1696,9 +2051,9 @@ def _plot_accuracy(figure, payload):
     else:
         travel.text(.5, .5, "No accepted measured homes", ha="center", transform=travel.transAxes)
     _axes_summary(travel, summary)
-    for channel, (axis, color, letter) in enumerate(zip(axes[1:],
-                    ("red", "green", "blue"), "XYZ"), 1):
-        selected = mapping is not None and channel == mapping["source_axis"] + 1
+    for channel, (axis, letter) in enumerate(zip(axes[1:], letters), 1):
+        color = colors[letter]
+        selected = mapping is not None and (scalar or channel == mapping["source_axis"] + 1)
         name = (_mapped_label(mapping) if selected else "Stream %s (diagnostic)" % letter) \
             if mapping is not None else "|%s|" % letter
         _axes_style(axis, name + " acceleration (g)")
@@ -1722,6 +2077,10 @@ def _plot_accuracy(figure, payload):
         _threshold(axis, trials[0])
         axis.legend(fontsize=8, loc="best")
         _absolute_limits(axis)
+    settings = trials[0].get("signal_filter", {}) if trials else {}
+    if settings.get("type", "disabled") != "disabled":
+        travel.set_title("Causal notch %.6g Hz / Q %.6g; acceleration traces use independently filtered stream channels" %
+                         (settings["frequency_hz"], settings["q"]), fontsize=9)
     _finish_layout(figure, "Commanded travel only; not physical stop accuracy. Qualifier excluded. Population statistics.", payload.get("reason"))
 
 
@@ -1731,9 +2090,8 @@ def _plot_noise(figure, payload):
     if recommendation:
         candidates = recommendation["start_threshold_g"]
         fmt = lambda value: "unavailable" if value is None else "%s g" % _number(value, 4)
-        note = "Configured-stream diagnostic hints: X %s; Y %s (not saved thresholds)." % (
-            fmt(candidates["x"]), fmt(candidates["y"]),
-            )
+        note = "Starting candidates: " + ", ".join("%s %s" % (axis.upper(), fmt(value))
+                                                   for axis, value in candidates.items()) + "."
         metric, mapping = _detector_context(recommendation)
         if mapping is not None:
             note = "Calibration uses %s. " % _mapped_label(mapping) + note
@@ -1751,10 +2109,12 @@ def _plot_noise(figure, payload):
         record = records[index]
         metric, mapping = _detector_context(record)
         _traces(axis, traces[index], mapping=mapping)
-        summary = ["Window %d (%s s)  |  Peak XYZ: %s g" % (
-                                index + 1, _number(record["duration_s"]),
-                                " / ".join(_number(record["noise_peak_g"][key]) for key in "xyz")),
-                   "RMS XYZ: %s g" % " / ".join(_number(record["noise_rms_g"][key]) for key in "xyz")]
+        keys = (mapping["axis"] if record.get("noise_metric") == "raw_mapped_axis_starting_heuristic"
+                else "xyz")
+        summary = ["Window %d (%s s)  |  Peak %s: %s g" % (
+                                index + 1, _number(record["duration_s"]), keys.upper(),
+                                " / ".join(_number(record["noise_peak_g"][key]) for key in keys)),
+                   "RMS %s: %s g" % (keys.upper(), " / ".join(_number(record["noise_rms_g"][key]) for key in keys))]
         if mapping is not None:
             summary.append("Physical %s noise peak: %s g (calibration metric)" % (
                 mapping["axis"].upper(), _number(record.get("noise_axis_peak_g"), 4)))

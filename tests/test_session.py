@@ -367,8 +367,17 @@ class StatusTest(unittest.TestCase):
         self.assertIn("without a quiet-range limit", policy)
         self.assertIn("no acceleration-derived motion proof for mapped-axis or explicit XYZ detection", policy)
 
+    def test_status_reports_per_axis_back_off(self):
+        obj = make_homing(options={"back_off_dist": "5", "y_back_off_dist": "50"})
+        messages = []
+        obj.cmd_STATUS(types.SimpleNamespace(respond_info=messages.append))
+        lines = [message for message in messages if "back-off" in message]
+        self.assertEqual(len(lines), 1)
+        self.assertIn("X 5 mm", lines[0])
+        self.assertIn("Y 50 mm", lines[0])
+
     def test_status_is_a_copy(self):
-        obj = make_homing()
+        obj = make_homing(options={"y_notch_frequency": 100.})
         self.assertIsNone(obj.get_status(0.0)["sample_timing_fault"])
         obj._record_sample_timing_fault("backend_batch", 0.1, 0.01, 0.02,
                                         cutoff=0.0, reason="too_old")
@@ -380,9 +389,15 @@ class StatusTest(unittest.TestCase):
         self.assertEqual(obj.sample_timing_fault["sample_age_ms"], 90.0)
         obj.sample_timing_fault["reason"] = "future"
         self.assertEqual(status["sample_timing_fault"]["reason"], "too_old")
-        self.assertEqual(set(status), {"threshold_g", "impact_sign", "homing_accel", "back_off_dist",
+        status["signal_filter"]["y"]["frequency_hz"] = 999.
+        self.assertEqual(obj.filter_settings("y")["frequency_hz"], 100.)
+        obj.notch_profiles["y"]["q"] = 20.
+        self.assertEqual(status["signal_filter"]["y"]["q"], 10.)
+        self.assertEqual(set(status), {"threshold_g", "impact_sign", "homing_accel", "back_off_dist", "min_home_dist",
+                                       "confirm_dist", "cruise_suspended", "fast_stop", "stall_guard", "push_limit",
+                                       "mcu_trigger",
                                        "homing", "baseline", "sample_timing_fault", "last", "sensor",
-                                       "backend", "workflows"})
+                                       "backend", "workflows", "signal_filter"})
 
 
 if __name__ == "__main__":
@@ -437,6 +452,64 @@ class MotorEnableTest(unittest.TestCase):
         obj = make_homing()
         start_session(obj, FakeRail(with_endstops(obj)["x"]))
         self.assertNotIn(plugin.ENABLE_SETTLE, obj.toolhead.dwells)
+
+
+class SettleOverlapTest(unittest.TestCase):
+    """Y's motor is switched on while X, left at its stop, backs off: one wait, not two."""
+
+    def _home_y(self, y_enabled=False, x_position=-0.4, move_time=0.08, options=None):
+        obj = make_homing(options=options)
+        endstops = with_endstops(obj, axes=("x", "y"))
+        toolhead, log = obj.toolhead, []
+        lines = {"stepper_x": EnableLine(log, "stepper_x", True),
+                 "stepper_y": EnableLine(log, "stepper_y", y_enabled)}
+        steppers = [types.SimpleNamespace(get_name=lambda n=name: n,
+                                          is_active_axis=lambda a, n=name: n == "stepper_" + a)
+                    for name in lines]
+        toolhead.position = [x_position, 150.0, 10.0, 0.0]
+        toolhead.get_position = lambda: list(toolhead.position)
+        toolhead.kin = types.SimpleNamespace(get_steppers=lambda: steppers,
+                                             get_status=lambda t: {"homed_axes": "xyz"})
+        queue = toolhead.manual_move
+
+        def manual_move(coord, speed):       # a queued move ends later, as in Klipper
+            queue(coord, speed)
+            toolhead.print_time = toolhead.get_last_move_time() + move_time
+        toolhead.manual_move = manual_move
+        obj.fake_printer.objects["stepper_enable"] = types.SimpleNamespace(
+            lookup_enable=lines.__getitem__)
+        obj.rails_by_axis["x"] = FakeRail(endstops["x"], info())
+        start_session(obj, FakeRail(endstops["y"], info(), name="stepper_y"))
+        return toolhead, log
+
+    def test_back_off_and_its_settle_run_inside_the_motor_settle(self):
+        toolhead, log = self._home_y()
+        self.assertEqual(log, [("stepper_y", 10.0)])
+        self.assertEqual(toolhead.moves, [([5.0, None, None], 150.0)])
+        # 0.08 s move, 0.1 s for the gantry, then what is left of the 0.25 s.
+        self.assertEqual(len(toolhead.dwells), 2)
+        self.assertEqual(toolhead.dwells[0], 0.1)
+        self.assertAlmostEqual(toolhead.dwells[1], plugin.ENABLE_SETTLE - 0.18)
+        self.assertAlmostEqual(toolhead.print_time, 10.0 + plugin.ENABLE_SETTLE)
+
+    def test_a_back_off_longer_than_the_motor_settle_adds_nothing(self):
+        toolhead, log = self._home_y(move_time=0.3)
+        self.assertEqual(toolhead.dwells, [0.1])
+        self.assertAlmostEqual(toolhead.print_time, 10.4)     # still 0.1 s after the move
+
+    def test_both_waits_are_kept_in_full(self):
+        for move_time in (0.0, 0.05, 0.149, 0.15, 0.151, 0.2, 1.0):
+            with self.subTest(move_time=move_time):
+                toolhead, log = self._home_y(move_time=move_time)
+                enabled_at = log[0][1]
+                self.assertGreaterEqual(toolhead.print_time + 1e-9, enabled_at + plugin.ENABLE_SETTLE)
+                self.assertGreaterEqual(toolhead.print_time + 1e-9, enabled_at + move_time + 0.1)
+
+    def test_each_wait_alone_is_unchanged(self):
+        toolhead, log = self._home_y(x_position=50.0)          # X clear of its stop
+        self.assertEqual((toolhead.moves, toolhead.dwells), ([], [plugin.ENABLE_SETTLE]))
+        toolhead, log = self._home_y(y_enabled=True)           # motors already on
+        self.assertEqual((log, toolhead.dwells), ([], [0.1]))
 
 
 class BackOffTest(unittest.TestCase):
@@ -851,7 +924,7 @@ class EnablePreparationTest(unittest.TestCase):
         obj = make_homing(options={"enable_settle_time": 2.0, "baseline_time": 1.0})
         endstop = with_endstops(obj)["x"]
         # Real dwell/check_pause can yield on a long buffered enable/backoff.
-        obj._enable_motors = lambda axis: obj.reactor.pause(obj.reactor.now + 0.75)
+        obj._enable_motors = lambda axis, settle=True: obj.reactor.pause(obj.reactor.now + 0.75)
         start_session(obj, FakeRail(endstop))
         self.assertGreaterEqual(obj.reactor.now, 10.75)
         self.assertTrue(obj.homing_active)

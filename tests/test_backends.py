@@ -1095,6 +1095,7 @@ class GenericTriggerTest(unittest.TestCase):
 
     def test_batch_straddling_arm_keeps_only_post_arm_trigger(self):
         obj = generic()
+        obj.contact_timing_observer = lambda *args: None
         baseline(obj)
         attempt, trigger = arm(obj, when=10.0625)
         rows = samples(10.060)
@@ -1103,6 +1104,10 @@ class GenericTriggerTest(unittest.TestCase):
         feed(obj, rows)
         self.assertEqual(trigger.messages, [[HIT]])
         self.assertAlmostEqual(obj.onset_time(attempt), rows[12][0], places=6)
+        observed = (rows[12][0], rows[-1][0], rows[-1][0] + .001)
+        self.assertEqual(attempt.trigger_batch_times, observed)
+        feed(obj, samples(10.065))
+        self.assertEqual(attempt.trigger_batch_times, observed)
 
     def test_clock_wrap_and_long_printer_uptime(self):
         obj = generic()
@@ -1602,7 +1607,8 @@ class CaptureTest(unittest.TestCase):
 class InvalidNumericOptionsTest(unittest.TestCase):
     def test_nonfinite_core_controls_are_rejected(self):
         for option in ("threshold", "x_threshold", "y_threshold", "homing_accel",
-                       "back_off_dist", "baseline_time", "stream_timeout",
+                       "back_off_dist", "x_back_off_dist", "y_back_off_dist",
+                       "baseline_time", "stream_timeout",
                        "travel_margin", "watchdog_margin"):
             with self.subTest(option=option):
                 with self.assertRaises(ConfigError):

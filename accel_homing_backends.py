@@ -47,8 +47,23 @@ def _ah_compat_sibling_module(module_name, package, source_file):
         return module
 
 
+def load_companion_module(short_name):
+    """Allow Git-only updates with the older extras symlinks, without sys.path edits."""
+    return _ah_compat_sibling_module(short_name, __package__, __file__)
+
+
+def load_filter_module():
+    return load_companion_module("accel_homing_filter")
+
+
+def load_stop_module():
+    return load_companion_module("accel_homing_stop")
+
+
 GRAVITY = 9806.65
 CLOCK_FREQ = 1000000.0
+GENTLE_MAX_SPEED = 40.0  # mm/s, selected rail's first approach
+GENTLE_MAX_ACCEL = 1000.0  # mm/s²
 REPORT_TRAVEL_MIN = 0.1
 REPORT_TRAVEL_MAX = 2.0
 STARTUP_REQUEST_TRAVEL_LIMIT = None  # disabled unless explicitly configured
@@ -214,6 +229,8 @@ class ConfiguredAccelBackend:
         if not hasattr(self.helper, self.interval_attr):
             raise config.error("accel_homing: %s cannot request a shorter reporting"
                                " interval; unsupported driver API" % self.name)
+        stop = load_stop_module()
+        self.raw_stop = stop.RawStop(owner, self, stop.flag(config, "fast_stop", True))
         self.active = False
         self.generation = 0
         self.saved_interval = self.applied_interval = None
@@ -292,6 +309,7 @@ class ConfiguredAccelBackend:
             if timer is not None:
                 self.owner.reactor.update_timer(
                     timer, self.owner.reactor.monotonic() + self.applied_interval)
+            self.raw_stop.start()
         except Exception:
             self.stop()
             raise
@@ -299,6 +317,7 @@ class ConfiguredAccelBackend:
     def stop(self):
         self.active = False
         self.generation += 1
+        self.raw_stop.stop()
         if self.legacy and self.client is not None:
             self.client.closed = True
         # Returning False unregisters only our client on the next callback.
@@ -365,6 +384,8 @@ class ConfiguredAccelBackend:
             pass
 
     def _receive(self, message, trace=None):
+        # The driver has just refreshed its sample clock for this batch.
+        self.raw_stop.note_batch()
         attempt = self.owner.attempt
         if (attempt is not None and attempt.axis_mapping is not None
                 and self.axes_map_snapshot() != attempt.driver_axes_map):
@@ -494,12 +515,22 @@ class ConfiguredAccelBackend:
         if trace is not None:
             trace["delivered"] = values
             trace["stage"] = "detector_dispatched"
-        self.owner._inspect({
+        packet = {
             "start_clock": self.print_time_to_clock(values[0][0]) & 0xFFFFFFFF,
             "delta_clock": self.print_time_to_clock(values[-1][0] - values[0][0]),
             "data": data, "#receive_time": now,
             "_sample_start_time_s": values[0][0], "_sample_end_time_s": values[-1][0],
-        })
+        }
+        self.owner._inspect(packet)
+        # The detector has already dispatched any stop. Keep the source-row
+        # timestamps from that packet only, even when tail data arrives later.
+        if (getattr(self.owner, "contact_timing_observer", None) is not None
+                and getattr(attempt, "reason", None) == "impact"):
+            onset = attempt.onset_sample
+            if (onset is not None and onset[0] == packet["start_clock"]
+                    and onset[1] == packet["delta_clock"] and onset[3] == len(values)
+                    and 0 <= onset[2] < len(values)):
+                attempt.trigger_batch_times = (values[onset[2]][0], values[-1][0], print_time)
 
     def validate_rail(self, info, error):
         speeds = [info.speed]

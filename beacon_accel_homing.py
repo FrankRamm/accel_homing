@@ -1,8 +1,10 @@
 # Beacon accelerometer X/Y homing endstop for Klipper and Kalico
 #
 # Detects the bump of the toolhead against the X/Y stop with the Beacon's
-# accelerometer and fires the stepper MCU trsync from the host. One touch per
-# home. The homing axis is watched in either direction until the toolhead
+# accelerometer and fires the stepper MCU trsync from the host. One sample over
+# the threshold stops the move, so an ordinary home is confirmed by a second
+# touch from a known distance (confirm_dist; 0 leaves a single touch). The
+# homing axis is watched in either direction until the toolhead
 # travels, then only against the travel (or in a configured direction). A
 # legacy Beacon path recognizes pressed starts from commanded versus measured
 # motion. Legacy configured batch sensors require startup motion proof. Simple
@@ -27,16 +29,24 @@ import mcu
 if __package__:
     from .accel_homing_backends import (ConfiguredAccelBackend, motion_proof_window,
                                         motion_startup_timeout, select_sensor,
-                                        _ah_compat_sibling_module)
+                                        _ah_compat_sibling_module, load_filter_module,
+                                        load_stop_module)
 else:  # Standalone offline replay harness; preserve package import failures.
     from accel_homing_backends import (ConfiguredAccelBackend, motion_proof_window,
                                        motion_startup_timeout, select_sensor,
-                                       _ah_compat_sibling_module)
+                                       _ah_compat_sibling_module, load_filter_module,
+                                       load_stop_module)
 
 _axes_module = _ah_compat_sibling_module("accel_homing_axes", __package__, __file__)
 validate_axis_mapping = _axes_module.validate_axis_mapping
 normalize_configured_axes_map = _axes_module.normalize_configured_axes_map
 CONFIGURED_METHOD = _axes_module.CONFIGURED_METHOD
+
+_filter = load_filter_module()
+CausalNotch, DISABLED = _filter.CausalNotch, _filter.DISABLED
+coefficients, profile, replay, same_rate = _filter.coefficients, _filter.profile, _filter.replay, _filter.same_rate
+RATE_TOLERANCE = _filter.RATE_TOLERANCE
+_stop = load_stop_module()
 
 SAMPLE = struct.Struct("<hhh")
 CLIPPED = 0x7FFF
@@ -52,7 +62,23 @@ BASELINE_MIN_SAMPLES = 50
 BASELINE_MAX_SAMPLES = 65536  # bounded pre-arm history, never silently evicted
 IMPACT_WINDOW = 0.015      # s after the onset in which the impact peak is kept
 IDLE_CLEANUP = 3.0         # s, closes a homing session left open by an error
-SECOND_TOUCH_TOLERANCE = 1.5   # mm, only used if a second touch is configured
+MAX_SHORT_HOME_RETRIES = 2     # re-homes after a G28 travel below min_home_dist
+MAX_CONFIRM_REHOMES = 5        # re-homes of one G28 until a touch repeats an earlier one
+CONFIRM_CRUISE_TIME = 0.040    # s after the ramp in which a trigger may still be the start of the move
+CONFIRM_CRUISE_MARGIN = 2.0    # mm a confirmation approach travels beyond that
+CONFIRM_SPEED_WINDOW = 0.010   # s, window for the commanded speed around a confirmation touch
+CONFIRM_STEADY_RATIO = 0.95    # share of the trigger's speed the steps had CONFIRM_CRUISE_TIME earlier
+CONFIRM_LENGTHEN_TIME = 0.030  # s of travel added when a confirmation touch was still accelerating
+CONFIRM_LENGTHEN_STEPS = 5     # times an axis may add that until restart
+SECOND_TOUCH_TOLERANCE = 1.5   # mm, a second or confirmation touch against its known distance
+POST_TRIGGER_NOTICE_MM = 1.0   # mm commanded into the stop after the trigger sample
+LOST_STEP_MIN_MM = 0.2         # mm a home is off its believed distance before lost steps are considered
+LOST_STEP_GRID = 0.2           # share of 4 full steps that distance may be off a multiple of them
+LOST_STEP_MIN_PERIOD = 0.3     # mm; a finer step grid is matched by chance too often
+LOST_STEP_MAX_PERIODS = 3      # periods; beyond that the match says nothing
+CRUISE_SETTLE = 0.25       # s after the acceleration ramp before a cruise threshold applies
+CRUISE_PEAK_EXCLUSION = 0.020  # s before the trigger batch left out of the cruise peak
+CRUISE_PEAK_QUEUE = 64     # batches held back from the cruise peak; older ones are counted early
 MIN_SPEED = 50.0           # mm/s, below this impacts were too soft in testing
 AUTO_DIRECTION_SPEED = 30.0    # mm/s of travel that fixes which way an impact points
 PRESSED_MIN_SPEED = 40.0   # mm/s commanded before missing motion counts as pressed
@@ -85,8 +111,13 @@ FAILURES = {
     "data_error": "accelerometer reported errors or overflows",
     "sample_gap": "accelerometer samples are missing or irregular",
     "sample_rate": "accelerometer sample rate is too low",
+    "filter_rate": "accelerometer sample rate changed or is invalid for the notch filter",
     "no_motion": "toolhead motion was not verified before the startup deadline",
     "proof_overflow": "native startup motion-proof history exceeded its bounded capacity",
+    "raw_stop_unconfirmed": "the batch detector found no impact where the fast stop requested one",
+    "push_limit": "the stepper MCU stopped the move because no fresh accelerometer data reached it in time",
+    "mcu_stop_unconfirmed": "the batch detector found no impact where the accelerometer MCU stopped the move",
+    "mcu_stop_early": "the accelerometer MCU stopped the move before the sample the batch detector triggered on",
 }
 
 
@@ -110,25 +141,27 @@ class QuietReference:
     """Bounded contiguous reference, optionally quiet, protected by the owner lock."""
 
     def __init__(self, axis, cutoff, duration, limit, threshold_g=None,
-                 require_quiet=True):
+                 require_quiet=True, selected_mapping=None, raw_index=None):
+        self.selected_mapping, self.raw_index = selected_mapping, raw_index
         self.axis, self.cutoff, self.duration, self.limit = axis, cutoff, duration, limit
         self.threshold_g = threshold_g
         self.require_quiet = require_quiet
         self.first = self.last = None
         self.last_receipt_time = None
         self.count = 0
-        self.totals = [0.0, 0.0, 0.0]
+        width = 3 if raw_index is None else 1
+        self.totals = [0.0] * width
         self.low = self.high = None
         self._samples = collections.deque()
         self._observations = collections.deque()
-        self._minimum = [collections.deque() for _ in range(3)]
-        self._maximum = [collections.deque() for _ in range(3)]
+        self._minimum = [collections.deque() for _ in range(width)]
+        self._maximum = [collections.deque() for _ in range(width)]
         self.overflow = False
         # Diagnostic summaries only; none of these fields admit a baseline.
         self.accepted = self.pre_cutoff = self.resets = 0
         self.observed_low = self.observed_high = None
         self.best_count, self.best_span = 0, 0.0
-        self.best_peak_to_peak = (0.0, 0.0, 0.0)
+        self.best_peak_to_peak = (0.0,) * width
         self.oldest_batch_age = self.newest_batch_age = None
 
     def add(self, when, values, observation=None):
@@ -176,7 +209,7 @@ class QuietReference:
             for queue in self._minimum + self._maximum:
                 queue.clear()
             self.first, self.count = None, 0
-            self.totals = [0.0, 0.0, 0.0]
+            self.totals = [0.0] * len(self.totals)
             self.low = self.high = None
             return "baseline_overflow"
         self.first, self.count = self._samples[0][1], len(self._samples)
@@ -199,12 +232,42 @@ class QuietReference:
         if (self.overflow or self.count < BASELINE_MIN_SAMPLES or self.first is None
                 or self.last - self.first + 0.000000001 < self.duration):
             return None
+        if self.raw_index is not None:
+            # The detector uses raw sensor indices even for a scalar measurement.
+            return tuple(self.totals[0] / self.count if i == self.raw_index else 0. for i in range(3))
         return tuple(value / self.count for value in self.totals)
 
 
 def clock_after(clock, reference):
     """32-bit clock comparison that survives wraparound."""
     return ((clock - reference) & 0xFFFFFFFF) < 0x80000000
+
+
+def crossing_fraction(before, level, limit):
+    """How far before a sample, in sample periods, a reading rose through the limit.
+
+    Linear between the sample before it, which was not over the limit, and
+    this one. 0 when that sample is unknown or was over the limit itself.
+    """
+    if before is None or not before <= limit < level:
+        return 0.0
+    return (level - limit) / (level - before)
+
+
+def lost_step_periods(difference, period):
+    """Whole 4-full-step periods in a travel difference, or None if it does not look like them.
+
+    One to LOST_STEP_MAX_PERIODS of them: a larger difference lands near some
+    multiple by chance, and is a trigger away from the stop more often.
+    """
+    if (period is None or type(difference) not in (int, float) or not math.isfinite(difference)
+            or period < LOST_STEP_MIN_PERIOD or abs(difference) < LOST_STEP_MIN_MM):
+        return None
+    periods = int(round(abs(difference) / period))
+    if (not 1 <= periods <= LOST_STEP_MAX_PERIODS
+            or abs(abs(difference) - periods * period) > LOST_STEP_GRID * period):
+        return None
+    return periods
 
 
 def axis_values(data, index):
@@ -224,13 +287,18 @@ def sample_slice(data, count):
     return data[:count * (3 if isinstance(data, tuple) else 6)]
 
 
+def flat_values(data):
+    """The x, y, z values of a batch as one flat tuple; batch drivers deliver that already."""
+    return data if isinstance(data, tuple) else tuple(v for row in SAMPLE.iter_unpack(data) for v in row)
+
+
 def decode_clips(raw, previous, clips):
     """Beacon sends a clip in either direction as 0x7FFF. As in beacon_klipper,
     a clip takes the sign of the sample before it on the same axis."""
     out = list(raw)
     last = list(previous)
     for i, value in enumerate(out):
-        axis = i % 3
+        axis = i % len(last)
         if value == CLIPPED:
             value = out[i] = clips[0] if last[axis] >= 0 else clips[1]
         last[axis] = value
@@ -263,48 +331,55 @@ def decode_native_values(raw, previous, clips):
 
 class _SignalQuality:
     """Original code observations, separate from baseline-subtracted decisions."""
-    def __init__(self, native, mapping, count_g, full_scale, clips, scope):
+    def __init__(self, native, mapping, count_g, full_scale, clips, scope, selected_axis=None):
         self.native, self.mapping = native, tuple(mapping)
         self.count_g, self.full_scale, self.clips = count_g, full_scale, clips
         self.scope = scope
+        self.selected_axis = selected_axis
+        self.axes = range(3) if selected_axis is None else (selected_axis,)
         self.markers, self.limits = [0, 0, 0], [0, 0, 0]
         self.first = self.last = None
         self.nonfinite = 0
 
     def observe(self, values, identity=None):
-        marked = False
-        for axis, (index, _sign) in enumerate(self.mapping):
-            value = values[index]
-            if not math.isfinite(value):
-                self.nonfinite += 1
-            elif self.native and value == CLIPPED:
-                self.markers[axis] += 1
-                marked = True
-            elif ((self.native and self.clips is not None and value in self.clips)
-                  or self.full_scale is not None and abs(value * self.count_g) >= self.full_scale):
-                self.limits[axis] += 1
-        if marked:
+        if self.selected_axis is not None and isinstance(values, (int, float)):
+            self.observe_axis(self.selected_axis, values, identity)
+            return
+        for axis in self.axes:
+            self.observe_axis(axis, values[self.mapping[axis][0]], identity)
+
+    def observe_axis(self, axis, value, identity=None):
+        if not math.isfinite(value):
+            self.nonfinite += 1
+        elif self.native and value == CLIPPED:
+            self.markers[axis] += 1
             self.first = self.first or identity
             self.last = identity
+        elif ((self.native and self.clips is not None and value in self.clips)
+              or self.full_scale is not None and abs(value * self.count_g) >= self.full_scale):
+            self.limits[axis] += 1
 
     def summary(self):
         count, limited = sum(self.markers), bool(sum(self.markers) or sum(self.limits))
+        markers = {"xyz"[axis]: self.markers[axis] for axis in self.axes}
+        limits = {"xyz"[axis]: self.limits[axis] for axis in self.axes}
         decoding = None
         if count:
             decoding = {"policy": NATIVE_CLIP_POLICY, "marker_axis_values": count,
-                        "marker_axis_values_xyz": dict(zip("xyz", self.markers)),
+                        "marker_axis_values_xyz": dict(markers),
                         "clip_values": list(self.clips), "count_g": self.count_g,
                         "sign_inferred": True, "true_amplitude_unknown": True,
                         "zero_seed_selects": "positive", "scope": self.scope,
                         "first_sample": None if self.first is None else list(self.first),
                         "last_sample": None if self.last is None else list(self.last)}
-        return {"amplitude_limited": limited, "excess_amplitude_unknown": limited,
+        selection = {} if self.selected_axis is None else {"selected_sensor_axis": "xyz"[self.selected_axis]}
+        return {**selection, "amplitude_limited": limited, "excess_amplitude_unknown": limited,
                 "peak_semantics": "bounded_native_endpoint_estimate" if count else "reported_sensor_derived",
                 "signal_scope": self.scope, "native_clip_decode": decoding,
                 "clipped_axis_values": count,
-                "clipped_axis_counts": dict(zip("xyz", self.markers)),
+                "clipped_axis_counts": markers,
                 "range_limit_axis_values": sum(self.limits),
-                "range_limit_axis_counts": dict(zip("xyz", self.limits))}
+                "range_limit_axis_counts": limits}
 
 
 def describe(r):
@@ -312,17 +387,31 @@ def describe(r):
     uncertainty = (" (bounded endpoint estimate; true sign/peak unknown)"
                    if (r.get("native_clip_decode") or {}).get("marker_axis_values") else
                    " (range reached; true peak may be higher)" if r.get("amplitude_limited") else "")
-    return ("%s pass %d: %s, onset %s g, peak %s g%s, noise +%.1f/-%.1f g, travel %s mm%s"
+    post = r.get("post_trigger_mm")
+    request = r.get("stop_request_after_onset_ms")
+    return ("%s pass %d: %s, onset %s g, peak %s g%s, noise +%.1f/-%.1f g, travel %s mm%s%s%s%s%s%s%s%s%s%s"
             % (r["axis"].upper(), r["pass"], r["result"], r["onset_g"], r["impact_peak_g"],
                uncertainty,
                r["noise_pos_g"], r["noise_neg_g"], r.get("travel_mm"),
-               ", origin kept" if r.get("kept_origin") else ""))
+               ", cruise threshold %s g" % r["cruise_threshold_g"] if r.get("cruise_threshold_active") else "",
+               "" if r.get("cruise_peak_g") is None else ", cruise peak %s g" % r["cruise_peak_g"],
+               "" if post is None else ", post-trigger %.3f mm" % post,
+               "" if request is None else ", stop request %.1f ms after onset" % request,
+               ", fast stop" if (r.get("fast_stop") or {}).get("requested") else "",
+               ", MCU stop" if (r.get("mcu_trigger") or {}).get("first") == "mcu" else "",
+               "" if (r.get("push_limit") or {}).get("min_headroom_ms") is None else
+               ", push limit headroom %.1f ms" % r["push_limit"]["min_headroom_ms"],
+               "" if not (r.get("lost_steps") or {}).get("periods") else
+               ", %d x 4 full steps off its start position" % r["lost_steps"]["periods"],
+               ", origin kept" if r.get("kept_origin") else "",
+               ", stop confirmed by a second touch" if r.get("stop_confirmed") else ""))
 
 
 def describe_reference(status):
     """Bounded, machine-axis diagnostic; raw sensor samples are not included."""
-    def xyz(values):
-        return "/".join("%.3f" % values[axis] for axis in ("x", "y", "z"))
+    def components(values):
+        return "/".join("%.3f" % value for value in values.values())
+    label = status["axis"].upper() if status.get("selected_sensor_axis") is not None else "XYZ"
     def age(value):
         return "unknown" if value is None else "%.2f" % value
     require_quiet = status.get("quiet_range_enforced", True)
@@ -331,20 +420,20 @@ def describe_reference(status):
     age_policy = ("past-age limit disabled" if status["max_sample_age_ms"] is None else
                   "max %.2f ms" % status["max_sample_age_ms"])
     result = ("baseline %s: %s (%s); best %s %d/%d samples, %.2f/%.2f ms,"
-            " p-p XYZ %s g (%s); observed p-p XYZ %s g;"
+            " p-p %s %s g (%s); observed p-p %s %s g;"
             " accepted %d, pre-cutoff %d, resets %d; sample age %s ms"
             " (%s), batch oldest/newest %s/%s ms"
             % (status["axis"].upper(), status["result"].replace("_", " "), status["phase"].replace("_", " "),
                "quiet" if require_quiet else "reference",
                status["best_quiet_samples"], status["required_samples"],
                status["best_quiet_span_ms"], status["required_span_ms"],
-               xyz(status["best_quiet_peak_to_peak_g"]), limit,
-               xyz(status["observed_peak_to_peak_g"]), status["accepted_samples"],
+               label, components(status["best_quiet_peak_to_peak_g"]), limit,
+               label, components(status["observed_peak_to_peak_g"]), status["accepted_samples"],
                status["pre_cutoff_samples"], status["quiet_resets"],
                age(status["sample_age_ms"]), age_policy,
                age(status["oldest_batch_age_ms"]), age(status["newest_batch_age_ms"])))
     if status["motion_proof_noise_bound_g"] is not None:
-        result += "; motion-proof noise bound XYZ %s g" % xyz(status["motion_proof_noise_bound_g"])
+        result += "; motion-proof noise bound XYZ %s g" % components(status["motion_proof_noise_bound_g"])
     if status.get("impact_threshold_g") is not None:
         result += "; trial impact threshold %.6g g" % status["impact_threshold_g"]
     return result
@@ -368,6 +457,11 @@ def describe_motion_proof(proof):
                value("deadline_after_arm_ms"), noise))
 
 
+def _back_off_speed(info, workflows):
+    speed = getattr(info, "retract_speed", None) or info.speed
+    return min(speed, info.speed) if getattr(workflows, "gentle_homing", False) else speed
+
+
 def homing_warnings(name, info):
     """Rail settings known to weaken detection. Advice only, never an error."""
     warnings = []
@@ -387,6 +481,18 @@ def homing_warnings(name, info):
     return warnings
 
 
+def threshold_ramp_warning(axis, threshold, accel):
+    """Manual threshold the homing acceleration alone can reach. Advice only."""
+    ramp = accel / MM_PER_S2_PER_G
+    limit = round(2.0 * ramp, 1)
+    if not threshold < limit:
+        return None
+    return ("accel_homing: %s threshold %.3g g is below %.1f g, twice the %.2f g that the"
+            " homing acceleration of %.0f mm/s^2 produces on its own. The start of a homing"
+            " move can trigger it and leave the origin at the start position. Raise the"
+            " threshold or calibrate the axis." % (axis.upper(), threshold, limit, ramp, accel))
+
+
 class Attempt:
     """State of one armed homing move. The trigger path runs in the Beacon serial thread."""
 
@@ -402,7 +508,11 @@ class Attempt:
         self.index = index
         self.map_sign = map_sign
         self.direction = direction
-        self.limit_raw = limit_raw
+        self.limit_raw = self.configured_limit_raw = limit_raw
+        self.cruise_limit_raw = self.cruise_clock = None
+        self.cruise_active = self.cruise_measuring = False
+        self.cruise_queue = collections.deque()  # (batch end clock, batch peak) not yet counted
+        self.cruise_peak = None    # largest detector reading of steady travel, raw units
         self.count_g = count_g
         self.baseline = None
         self.done = False
@@ -416,18 +526,28 @@ class Attempt:
         self.sums = [0.0, 0.0, 0.0]  # integrated readings since the pass started
         self.vector_mode = False   # fresh-reference policy; no acceleration motion proof
         self.axis_mapping = None   # frozen configured-stream -> machine-axis mapping
+        self.quality_axis = None   # configured-stream channel monitored during gentle homing
         self.capture_axes_map = None  # raw sensor -> configured-stream coordinates
+        self.capture_sensor_context = None  # source identity frozen before arming
         self.driver_axes_map = None  # batch driver must not change its delivered frame
         self.experimental = None  # runtime-only immutable snapshot for this home
         self.experimental_weights = None
         self.experimental_pending_time = self.experimental_evidence_sample = None
         self.experimental_evidence_time = self.experimental_route = None
         self.experimental_decision_time = None
+        self.mapped_compare_max_age_s = None
         self.experimental_age_oldest = self.experimental_age_newest = None
         self.experimental_observe = False
         self.experimental_envelope = {"eligible_batches": 0, "max_oldest_eligible_age_s": None,
                                       "max_newest_eligible_age_s": None, "future_sample_seen": False,
                                       "first_eligible_sample": None, "first_eligible_after_arm_s": None}
+        self.notch = None
+        self.filter_first_sample = None
+        self.filter_last_time = self.filter_tail_error = None
+        self.filter_last_clock = None
+        self.filter_last_interval = self.filter_last_packet = None
+        self.first_armed_sample = None
+        self.reference_sampling = None
         self.signal_quality = None
         self.signal_packet = None
         self.reference_signal_quality = None
@@ -457,6 +577,13 @@ class Attempt:
         self.proof_first_sample_time = self.proof_sample_time = None
         self.proof_method = None
         self.request_time = None
+        self.stop_sent = False      # the stop command of this move has left the host
+        self.raw_stop = None        # accel_homing_stop state when the fast stop may act
+        self.raw_stop_skipped = None
+        self.mcu_trigger = None     # accel_homing_stop state when the accelerometer MCU may stop it
+        self.mcu_trigger_skipped = None
+        self.lease = None           # accel_homing_stop stop timer when max_push bounds this move
+        self.lease_duration = self.lease_clock = None
         self.sample_dt = 0.0
         self.first_clock = self.last_end_clock = None
         self.auto_direction = 0     # impact direction found from the travel
@@ -472,10 +599,13 @@ class Attempt:
         self.onset_batch = None
         self.onset_sample = None    # original captured packet and selected sample
         self.onset_raw = 0.0
+        self.onset_fraction = 0.0   # sample periods before that sample at which the limit was crossed
+        self.last_level2 = None     # squared detector reading of the newest quiet sample
         self.impact_peak = 0.0
         self.impact_until = None
         self.record = None
         self.start_position = self.expected_travel = None
+        self.believed_distance = None  # to the stop, from the real position before homing
 
 
 class BeaconAccelEndstop:
@@ -496,7 +626,11 @@ class BeaconAccelEndstop:
         # The trigger sync lives on the stepper MCU, taken from the first stepper.
         if self._dispatch is None:
             self._mcu = stepper.get_mcu()
-            self._dispatch = mcu.TriggerDispatch(self._mcu)
+            # With mcu_trigger it lives on the accelerometer's MCU, which then
+            # triggers it itself; the stepper MCUs get their own trsync below.
+            trigger = getattr(self._owner, "mcu_trigger", None)
+            self._dispatch = mcu.TriggerDispatch(
+                self._mcu if trigger is None else trigger.dispatch_mcu(self._mcu))
         self._dispatch.add_stepper(stepper)
 
     def get_steppers(self):
@@ -516,17 +650,49 @@ class BeaconAccelEndstop:
 
     def home_start(self, print_time, sample_time, sample_count, rest_time, triggered=True):
         attempt = self._owner.prepare(self, print_time)
-        completion = self._dispatch.start(print_time)
+        push_limit = getattr(self._owner, "push_limit", None)
+        completion = (self._dispatch.start(print_time) if push_limit is None
+                      else push_limit.start(self, attempt, print_time))
         self._owner.arm(attempt)
+        trigger = getattr(self._owner, "mcu_trigger", None)
+        if trigger is not None:
+            trigger.arm(self, attempt, mcu.MCU_trsync.REASON_ENDSTOP_HIT)
         return completion
 
     def home_wait(self, home_end_time):
         try:
             self._dispatch.wait_end(home_end_time)
+            # A fast stop only asked the steppers to stop. The batch detector
+            # must still reach that sample before the move is disarmed.
+            await_early_stop = getattr(self._owner, "await_early_stop", None)
+            if await_early_stop is not None:
+                await_early_stop()
         finally:
             attempt = self._owner.disarm()
         result = self._dispatch.stop()
-        return self._owner.finish(self, attempt, result)
+        # The dispatcher is already stopped. Native homing may rewrite the
+        # toolhead position (and trim its trapq history) as soon as we return.
+        observer = getattr(self._owner, "contact_timing_observer", None)
+        if observer is not None and attempt is not None:
+            try:
+                observer(attempt, home_end_time)
+            except Exception:
+                logging.exception("accel_homing: could not retain contact planner timing")
+        if attempt is not None:
+            workflows = getattr(self._owner, "workflows", None)
+            if workflows is not None and getattr(workflows, "gentle_homing", False):
+                workflows.observe_saved_gentle_seek(attempt, home_end_time)
+        trigger_time = self._owner.finish(self, attempt, result)
+        if (not trigger_time and observer is not None and attempt is not None
+                and getattr(attempt, "reason", None) is None):
+            session = getattr(workflows, "session", None) or {}
+            controller = session.get("auto_notch_controller")
+            if controller is not None and session.get("gentle_frozen_candidate"):
+                try:
+                    controller.collect_missed_contact_tail(attempt, home_end_time)
+                except Exception:
+                    logging.exception("accel_homing: could not retain missed-contact tail")
+        return trigger_time
 
     def query_endstop(self, print_time):
         return 0
@@ -559,8 +725,42 @@ class BeaconAccelHoming:
             validate_threshold(value, axis + "_threshold", config.error)
         self.impact_sign = {a: config.getint("%s_impact_sign" % a, 0, minval=-1, maxval=1)
                             for a in AXES}
+        shared_cruise = config.getfloat("cruise_threshold", 0.0, minval=0.0)
+        self.cruise_threshold_g = {a: config.getfloat("%s_cruise_threshold" % a, shared_cruise,
+                                                      minval=0.0) for a in AXES}
+        for axis, value in self.cruise_threshold_g.items():
+            if value:
+                validate_threshold(value, axis + "_cruise_threshold", config.error)
+        # An explicit value, 0 included, replaces a cruise threshold saved by calibration.
+        self.cruise_threshold_set = {a for a in AXES if config.get("cruise_threshold", None) is not None
+                                     or config.get("%s_cruise_threshold" % a, None) is not None}
         self.homing_accel = config.getfloat("homing_accel", 5000.0, minval=0.0)
-        self.back_off_dist = config.getfloat("back_off_dist", 5.0, minval=0.0, maxval=20.0)
+        shared_back_off = config.getfloat("back_off_dist", 5.0, minval=0.0)
+        self.back_off_dist = {a: config.getfloat("%s_back_off_dist" % a, shared_back_off,
+                                                 minval=0.0) for a in AXES}
+        shared_min_home = config.getfloat("min_home_dist", 0.0, minval=0.0)
+        self.min_home_dist = {a: config.getfloat("%s_min_home_dist" % a, shared_min_home,
+                                                 minval=0.0) for a in AXES}
+        # One trigger is not proof of the stop: a single sample over the limit
+        # also stops the move mid-travel. A home counts once a second touch from
+        # this far away triggers at the same place.
+        shared_confirm = config.getfloat("confirm_dist", 10.0, minval=0.0)
+        self.confirm_dist = {a: config.getfloat("%s_confirm_dist" % a, shared_confirm,
+                                                minval=0.0) for a in AXES}
+        # Take the trigger position where the reading crossed the threshold
+        # between two samples, instead of at the first sample over it.
+        self.trigger_interpolation = _stop.flag(config, "trigger_interpolation", True)
+        # Let patched accelerometer firmware stop the move itself; off unless set.
+        self.mcu_trigger_enabled = _stop.flag(config, "mcu_trigger", False)
+        # Largest commanded travel in mm without fresh accelerometer data; 0 is off.
+        shared_push = config.getfloat("max_push", 0.0, minval=0.0)
+        self.max_push = {a: config.getfloat("%s_max_push" % a, shared_push, minval=0.0)
+                         for a in AXES}
+        for name, value in [("max_push", shared_push)] + [
+                (a + "_max_push", v) for a, v in self.max_push.items()]:
+            if not math.isfinite(value) or (value and not _stop.MIN_PUSH <= value <= _stop.MAX_PUSH):
+                raise config.error("accel_homing: %s must be 0 (off) or between %.12g and %.12g mm"
+                                   % (name, _stop.MIN_PUSH, _stop.MAX_PUSH))
         self.baseline_batches = config.getint("baseline_batches", 25, minval=10, maxval=200)
         self.baseline_time = config.getfloat("baseline_time", 0.1, minval=0.05, maxval=1.0)
         self.baseline_noise_floor = config.getfloat("baseline_noise_floor", 0.7,
@@ -571,11 +771,19 @@ class BeaconAccelHoming:
         self.travel_margin = config.getfloat("travel_margin", 1.1, minval=1.0, maxval=2.0)
         self.watchdog_margin = config.getfloat("watchdog_margin", 0.15, minval=0.0, maxval=2.0)
         scalar_options = {"homing_accel": self.homing_accel,
-                          "back_off_dist": self.back_off_dist, "baseline_time": self.baseline_time,
+                          "back_off_dist": shared_back_off, "baseline_time": self.baseline_time,
                           "baseline_noise_floor": self.baseline_noise_floor,
                           "enable_settle_time": self.enable_settle_time,
                           "stream_timeout": self.stream_timeout, "travel_margin": self.travel_margin,
                           "watchdog_margin": self.watchdog_margin}
+        for axis, value in self.back_off_dist.items():
+            scalar_options["%s_back_off_dist" % axis] = value
+        scalar_options["min_home_dist"] = shared_min_home
+        for axis, value in self.min_home_dist.items():
+            scalar_options["%s_min_home_dist" % axis] = value
+        scalar_options["confirm_dist"] = shared_confirm
+        for axis, value in self.confirm_dist.items():
+            scalar_options["%s_confirm_dist" % axis] = value
         for option, value in scalar_options.items():
             if not math.isfinite(value):
                 raise config.error("accel_homing: %s must be finite" % option)
@@ -585,6 +793,25 @@ class BeaconAccelHoming:
         # Driver runtime maps cannot distinguish an explicit identity from defaults.
         self.sensor_config = config.getsection(self.sensor_name)
         self.backend = None if self.is_beacon else ConfiguredAccelBackend(self, config, self.sensor)
+        self.mcu_trigger = _stop.McuTrigger(self, self.mcu_trigger_enabled)
+        problem = ("mcu_trigger needs a configured accelerometer, not Beacon" if self.is_beacon
+                   and self.mcu_trigger_enabled else
+                   self.mcu_trigger.setup(self.sensor, self.sensor_name))
+        if problem:
+            raise config.error("accel_homing: %s. Remove mcu_trigger" % problem)
+        frequency = config.getfloat("notch_frequency", 0.0)
+        q = config.getfloat("notch_q", 10.0)
+        try:
+            profile(frequency, q)  # Validate shared values even if both axes override them.
+            self.notch_profiles = {
+                axis: profile(config.getfloat(axis + "_notch_frequency", frequency),
+                              config.getfloat(axis + "_notch_q", q)) for axis in AXES}
+            if self.backend is not None and self.backend.rate is not None:
+                for settings in self.notch_profiles.values():
+                    if settings != DISABLED:
+                        coefficients(settings, self.backend.rate)
+        except ValueError as exc:
+            raise config.error("accel_homing: %s" % exc)
         if self.backend is not None and config.get("threshold", None) is None:
             default_threshold = min(8.0, self.backend.full_scale * 0.5)
             for axis in AXES:
@@ -595,8 +822,10 @@ class BeaconAccelHoming:
         self.sensor_fault_lock = threading.Lock()
         self.endstops = {}
         self.trigger_cmds = {}
+        self.trigger_queues = {}
+        self.push_limit = _stop.PushLimit(self, self.max_push)
         self.beacon = self.helper = self.toolhead = self.main_mcu = None
-        self.impact_window = 0
+        self.impact_window = self.cruise_exclusion = 0
         self.beacon_freq = 1.0
         self.saved_handler = None
         self.sensor_clock = self.clock_to_time = None
@@ -625,7 +854,8 @@ class BeaconAccelHoming:
         self.saved_accel = None
         self.last_batch = None
         self.last_activity = 0.0
-        self.homed_before = self.last_pass = None
+        self.homed_before = self.last_pass = self.first_pass = None
+        self.start_homed = self.start_believed_distance = None
         self.last = {}
         self.history = collections.deque(maxlen=20)
         self.capture_batches = None
@@ -634,6 +864,7 @@ class BeaconAccelHoming:
         self.capture_samples = self.capture_dropped = 0
         self.capture_limit = 200000
         self.capture_baseline = None
+        self.capture_projection = None
         self.capture_attempt = None
         self.capture_attempts = 0
         self.beta_capture = self.beta_motion_capture = None
@@ -641,11 +872,14 @@ class BeaconAccelHoming:
         self.kinematics_home = None
         self.kinematics_home_owner = None
         self.ordinary_home = None
+        self.cruise_suspended = set()  # axes whose cruise threshold proved too low, until restart
+        self.confirm_extra = {}  # mm added to the confirmation back-off of an axis, until restart
         self.operation_generation = 0
         self.noise_session = self.noise_window = None
         self.owned_sensor_clients = collections.deque(maxlen=8)
         self.watchdog = self.reactor.register_timer(self._watchdog)
         self.idle_timer = self.reactor.register_timer(self._idle_check)
+        self.stall_guard = _stop.StallGuard(self.reactor, _stop.flag(config, "stall_guard", True))
 
         self.printer.lookup_object("pins").register_chip("beacon_accel", self)
         self.printer.lookup_object("pins").register_chip("accel_homing", self)
@@ -658,6 +892,7 @@ class BeaconAccelHoming:
         self.printer.register_event_handler("klippy:shutdown", self._end_session)
         for event in ("stepper_enable:motor_off", "klippy:shutdown", "klippy:disconnect"):
             self.printer.register_event_handler(event, self._cancel_pending_operations)
+        self.printer.register_event_handler("klippy:disconnect", self.stall_guard.exit)
         gcode = self.printer.lookup_object("gcode")
         gcode.register_command("BEACON_ACCEL_HOMING_STATUS", self.cmd_STATUS,
                                desc="Report the last Beacon accelerometer homing results")
@@ -697,12 +932,23 @@ class BeaconAccelHoming:
             self.sensor_clock = self.backend
             self.clock_to_time = self.backend.clock_to_time
         self.impact_window = int(self.sensor_clock.seconds_to_clock(IMPACT_WINDOW))
+        self.cruise_exclusion = int(self.sensor_clock.seconds_to_clock(CRUISE_PEAK_EXCLUSION))
         self.beacon_freq = float(self.sensor_clock.seconds_to_clock(1.0))
         full_scale = self._full_scale_g(self.scale)
         for axis, value in self.threshold_g.items():
             validate_threshold(value, axis + "_threshold", self.printer.config_error, full_scale)
         for endstop in self.endstops.values():
             endstop.setup_trigger(self._trigger_command)
+        missing = self.mcu_trigger.connect(self._stop_queue)
+        if missing:
+            raise self.printer.config_error(
+                "accel_homing: mcu_trigger needs accelerometer MCU firmware with the accel_homing"
+                " patch (%s). See docs/advanced/mcu-trigger.md, or remove mcu_trigger" % missing)
+        missing = self.push_limit.connect(self.endstops, self._stop_queue)
+        if missing:
+            raise self.printer.config_error(
+                "accel_homing: max_push cannot be used here: %s. Remove max_push (and"
+                " x_max_push, y_max_push) to home without that limit" % missing)
         if self.homing_accel and not any(hasattr(self.toolhead, n) for n in (
                 "set_max_velocities", "set_accel", "_calc_junction_deviation")):
             raise self.printer.config_error(
@@ -719,6 +965,10 @@ class BeaconAccelHoming:
                     self.backend.validate_rail(rail.get_homing_info(), self.printer.config_error)
                 for msg in homing_warnings(rail.get_name(), rail.get_homing_info()):
                     configfile.runtime_warning(msg)
+        for axis in sorted(self.workflows.manual_axes):
+            msg = threshold_ramp_warning(axis, self.threshold_g[axis], self._ramp_accel())
+            if msg:
+                configfile.runtime_warning(msg)
         kin = self.toolhead.get_kinematics()
         home = getattr(kin, "home", None)
         if (getattr(home, "__self__", None) is self
@@ -750,39 +1000,87 @@ class BeaconAccelHoming:
             return self.kinematics_home(homing)
         suppressed = (self.workflows.session is not None or self.workflows.in_home
                       or self.noise_session is not None)
-        context = {"homing": homing, "rails": {}, "valid": not suppressed}
+        context = {"homing": homing, "rails": {}, "homed": {}, "valid": not suppressed}
         self.ordinary_home = context
+        restore = None
         try:
-            result = self.kinematics_home(homing)
             if context["valid"]:
+                restore = self._verify_after_each_rail(homing, context)
+            workflows = self.workflows
+            if workflows.in_home and workflows.session:
+                result = workflows.centered_gentle_home(homing)
+            else:
+                result = self.kinematics_home(homing)
+            if context["valid"]:
+                self._rehome_short_axes(context)
                 self._retract_completed_home(context)
             return result
         finally:
+            if restore is not None:
+                restore()
             context["valid"] = False
             self.ordinary_home = None
 
+    def _verify_after_each_rail(self, homing, context):
+        """Verify each plugin axis as soon as its own home_rails call returns.
+
+        Stock kinematics home X, Y and Z in one call. Verifying only after that
+        call would let Y, and a probe-homed Z, start from an X that is not yet
+        confirmed. home_rails has applied its final coordinate fixes when it
+        returns, so moving here is as safe as after kinematics.home. Returns
+        the function that removes the hook, or None if it could not be set.
+        """
+        original = getattr(homing, "home_rails", None)
+        if not callable(original):
+            return None
+        own = "home_rails" in getattr(homing, "__dict__", {})
+
+        def home_rails(*args, **kwargs):
+            result = original(*args, **kwargs)
+            if context["valid"] and self.ordinary_home is context:
+                self._rehome_short_axes(context)
+            return result
+
+        try:
+            homing.home_rails = home_rails
+        except Exception:
+            return None  # verified after kinematics.home instead
+
+        def restore():
+            try:
+                if own:
+                    homing.home_rails = original
+                else:
+                    del homing.home_rails
+            except Exception:
+                pass
+        return restore
+
     def _retract_completed_home(self, context):
-        distance = context.get("distance", self.back_off_dist)
-        if (not distance or not context["rails"]
+        if (not context["rails"]
                 or (hasattr(self.printer, "is_shutdown") and self.printer.is_shutdown())):
             return
-        if not math.isfinite(distance) or distance < 0.0:
-            raise self.printer.command_error("accel_homing: invalid final back-off distance")
         position = self.toolhead.get_position()
         coord, speeds = [None, None, None], []
         for axis, (rail, record) in context["rails"].items():
             if self.last.get(axis) is not record or self._homed(axis) is not True:
                 continue
+            distance = context.get("distance", self.back_off_dist[axis])
+            if not distance:
+                continue
+            if not math.isfinite(distance) or distance < 0.0:
+                raise self.printer.command_error("accel_homing: invalid final back-off distance")
             info = rail.get_homing_info()
             low, high = rail.get_range()
-            speed = getattr(info, "retract_speed", None) or info.speed
+            speed = _back_off_speed(info, self.workflows)
             current = position[AXES[axis]]
             if (not all(math.isfinite(value) for value in
                         (low, high, info.position_endstop, speed, current))
                     or low >= high or speed <= 0.0):
                 raise self.printer.command_error("accel_homing: invalid final back-off geometry/speed")
             away = -1.0 if info.positive_dir else 1.0
-            target = min(max(info.position_endstop + away * distance, low), high)
+            target = info.position_endstop + away * distance
+            self._check_back_off_range(axis, target, low, high)
             target_free = (target - info.position_endstop) * away
             free = (current - info.position_endstop) * away
             # Kalico may already have retracted. Never move back toward a stop
@@ -814,6 +1112,471 @@ class BeaconAccelHoming:
             finally:
                 self._restore_accel()
 
+    def _rehome_short_axes(self, context):
+        """Verify the plugin axes this G28 has homed so far.
+
+        With confirm_dist every home is confirmed by a second touch, see
+        _confirm_home. Without it only min_home_dist applies: an axis whose
+        G28 travel was shorter backs off that distance and homes again.
+        """
+        if context.get("verifying") or (hasattr(self.printer, "is_shutdown")
+                                        and self.printer.is_shutdown()):
+            return
+        generation = self.operation_generation
+
+        def current():
+            return (context["valid"] and self.operation_generation == generation
+                    and not (hasattr(self.printer, "is_shutdown")
+                             and self.printer.is_shutdown()))
+
+        def interrupted():
+            return self.printer.command_error("accel_homing: re-home was interrupted")
+
+        # Every plugin-axis home counts, also one that was not accepted for the
+        # final back-off: an unconfirmed short home must never be kept.
+        verified = context.setdefault("verified", {})
+        for axis, (rail, record) in list(context.get("homed", {}).items()):
+            if verified.get(axis) is record:
+                continue
+            minimum = self.min_home_dist[axis]
+            confirm = self._confirm_distance(axis, rail)
+            if confirm and rail.get_homing_info().retract_dist and (record.get("pass") or 1) >= 2:
+                # Klipper touched twice itself, and _handle_move_end held that
+                # second touch to its retract distance.
+                confirm = 0.0
+            if not minimum and not confirm:
+                continue
+            if not callable(getattr(context.get("homing"), "home_rails", None)):
+                # Nothing has moved yet. Without home_rails the axis cannot be homed again.
+                raise self.printer.command_error(
+                    "accel_homing: %s cannot be confirmed: this homing code offers no home_rails "
+                    "to home the axis again. confirm_dist: 0 and min_home_dist: 0 accept a "
+                    "single unconfirmed touch" % axis.upper())
+            # home_rails of a re-home must not start another verification.
+            context["verifying"] = True
+            try:
+                if confirm:
+                    self._confirm_home(context, axis, rail, record, confirm, current, interrupted)
+                else:
+                    self._rehome_short_axis(context, axis, rail, record, minimum, current, interrupted)
+            finally:
+                context["verifying"] = False
+                context.get("travel_budget", {}).pop(axis, None)
+            verified[axis] = context["homed"][axis][1]
+
+    def _homing_ramp(self, axis, rail):
+        """Speed and acceleration the planner gives this axis' homing move."""
+        info = rail.get_homing_info()
+        max_velocity, accel = self.toolhead.get_max_velocity()
+        if self.homing_accel:
+            accel = min(accel, self.homing_accel)
+        rail_accel = getattr(info, "accel", None)  # Kalico replaces the limit with a rail value
+        if type(rail_accel) in (int, float) and math.isfinite(rail_accel) and rail_accel > 0.0:
+            accel = rail_accel
+        speed = min(info.speed, max_velocity)
+        # Kalico's limited_cartesian and limited_corexy cap each axis on top.
+        kin = self.toolhead.get_kinematics()
+        limits = getattr(kin, "max_accels", None)
+        if not isinstance(limits, (list, tuple)) or len(limits) < 2:
+            limits = (getattr(kin, "max_x_accel", None), getattr(kin, "max_y_accel", None))
+        limits = tuple(limits[:2])
+        if all(type(value) in (int, float) and math.isfinite(value) and value > 0.0
+               for value in limits):
+            if getattr(kin, "scale_per_axis", False) is True:
+                # Scaled with the live limit; this is the lower of both kinematics.
+                accel = accel * limits[AXES[axis]] / math.hypot(*limits)
+            else:
+                accel = min(accel, limits[AXES[axis]])
+        velocities = getattr(kin, "max_velocities", None)
+        if (isinstance(velocities, (list, tuple)) and len(velocities) >= 2
+                and type(velocities[AXES[axis]]) in (int, float)
+                and math.isfinite(velocities[AXES[axis]]) and velocities[AXES[axis]] > 0.0):
+            speed = min(speed, velocities[AXES[axis]])
+        return speed, accel
+
+    def _start_of_move(self, axis, rail):
+        """Travel in mm within which a trigger may still be the start of the move.
+
+        The acceleration ramp and the vibration it leaves behind for a moment:
+        false triggers of the start of a move repeat at about the same travel.
+        """
+        speed, accel = self._homing_ramp(axis, rail)
+        if not all(math.isfinite(value) and value > 0.0 for value in (speed, accel)):
+            return 0.0
+        return speed * speed / (2.0 * accel) + CONFIRM_CRUISE_TIME * speed
+
+    def _confirm_distance(self, axis, rail):
+        """Back-off before a confirmation touch in mm; 0 when the axis has none.
+
+        The approach has to reach the homing speed and leave the start of the
+        move behind before the stop. Otherwise the confirmation would be a
+        softer impact, inside the part of a move that false-triggers most.
+        """
+        distance = self.confirm_dist[axis]
+        if not distance:
+            return 0.0
+        # What _steady_before_trigger asks of the touch, and a margin.
+        speed, _accel = self._homing_ramp(axis, rail)
+        window = CONFIRM_SPEED_WINDOW * speed if math.isfinite(speed) and speed > 0.0 else 0.0
+        needed = self._start_of_move(axis, rail) + window + CONFIRM_CRUISE_MARGIN
+        # A Kalico rail min_home_dist would add its own re-home to a shorter approach.
+        rail_minimum = getattr(rail.get_homing_info(), "min_home_dist", 0.0) or 0.0
+        if rail_minimum:
+            needed = max(needed, rail_minimum + SECOND_TOUCH_TOLERANCE)
+        # Plus what earlier homes showed this axis needs on top of the estimate.
+        return max(distance, self.min_home_dist[axis], needed) + self.confirm_extra.get(axis, 0.0)
+
+    @staticmethod
+    def _room_behind_stop(rail):
+        """mm from the stop to the far limit of the rail: the longest back-off there is."""
+        info = rail.get_homing_info()
+        low, high = rail.get_range()
+        return info.position_endstop - low if info.positive_dir else high - info.position_endstop
+
+    def _lengthen_confirmation(self, axis, rail, distance):
+        """A touch found the stop again while the move still accelerated: come from further back.
+
+        The planner ramps longer than estimated (input shaping, a limit the
+        plugin cannot see). The axis keeps the longer back-off until restart.
+        """
+        speed, _accel = self._homing_ramp(axis, rail)
+        extra = CONFIRM_CRUISE_MARGIN
+        if math.isfinite(speed) and speed > 0.0:
+            extra = max(extra, CONFIRM_LENGTHEN_TIME * speed)
+        grown = self.confirm_extra.get(axis, 0.0)
+        if (grown + extra > CONFIRM_LENGTHEN_STEPS * extra + 1e-9
+                or distance + extra > self._room_behind_stop(rail) + 1e-9):
+            # Something else keeps the touches from steady speed, or the rail
+            # ends before a longer back-off: more room does not help, or is not there.
+            return distance
+        self.confirm_extra[axis] = grown + extra
+        logging.info("accel_homing: %s confirmation touch was still accelerating at the stop; "
+                     "its back-off is %.2f mm until restart (was %.2f mm)",
+                     axis.upper(), distance + extra, distance)
+        return distance + extra
+
+    def _steady_before_trigger(self, attempt, record):
+        """Whether the steps ran at the trigger's speed for a moment before it.
+
+        A trigger while the move still accelerates, or right after, may be the
+        start of the move and proves no stop. Measured from the step history,
+        so it holds whatever limits the planner applied. None if it cannot say.
+        """
+        onset, steppers = record.get("onset_time_s"), getattr(attempt, "steppers", None)
+        if record.get("result") != "impact" or type(onset) not in (int, float) or not steppers:
+            return None
+        try:
+            at_trigger = self._commanded_speed(attempt, onset, CONFIRM_SPEED_WINDOW)
+            before = self._commanded_speed(attempt, onset - CONFIRM_CRUISE_TIME, CONFIRM_SPEED_WINDOW)
+            step = max(stepper.get_step_dist() for stepper in steppers) / CONFIRM_SPEED_WINDOW
+        except Exception:
+            return None
+        if (not all(type(value) in (int, float) and math.isfinite(value)
+                    for value in (at_trigger, before, step)) or at_trigger <= 2.0 * step):
+            return None
+        return before + step >= CONFIRM_STEADY_RATIO * at_trigger
+
+    @staticmethod
+    def _past_start_of_move(record, travel, zone):
+        steady = record.get("steady_before_trigger")
+        return travel > zone if steady is None else steady is True
+
+    @staticmethod
+    def _lost_step_allowance(record):
+        """Steps lost while a touch pushed into the stop lengthen the next approach.
+
+        They cannot exceed that push, which the record has as post_trigger_mm.
+        """
+        push = record.get("post_trigger_mm")
+        if type(push) not in (int, float) or not math.isfinite(push) or push <= 0.0:
+            return 0.0
+        return min(push, SECOND_TOUCH_TOLERANCE)
+
+    def _rehome_axis(self, context, axis, rail, distance, current, interrupted, settle=False):
+        """Back off this far from where the axis has its stop and home it again."""
+        info = rail.get_homing_info()
+        low, high = rail.get_range()
+        away = -1.0 if info.positive_dir else 1.0
+        target = info.position_endstop + away * distance
+        self._check_back_off_range(axis, target, low, high)
+        coord = [None, None, None]
+        coord[AXES[axis]] = target
+        try:
+            self._limit_accel()
+            if not current():
+                raise interrupted()
+            self.toolhead.manual_move(coord, _back_off_speed(info, self.workflows))
+            if settle:
+                # A mapped model takes its reference without a quiet-range limit.
+                self.toolhead.dwell(self.baseline_time)
+            self.toolhead.wait_moves()
+        finally:
+            self._restore_accel()
+        if not current():
+            raise interrupted()
+        homepos = [None] * 4
+        homepos[AXES[axis]] = info.position_endstop
+        forcepos = list(homepos)
+        forcepos[AXES[axis]] += (-1.5 * (info.position_endstop - low) if info.positive_dir
+                                 else 1.5 * (high - info.position_endstop))
+        context["rails"].pop(axis, None)
+        context["homed"].pop(axis, None)
+        context.setdefault("first_travel", {}).pop(axis, None)
+        context["homing"].home_rails([rail], forcepos, homepos)
+        if not current():
+            raise interrupted()
+        entry = context["rails"].get(axis)
+        if entry is None:
+            raise self.printer.command_error(
+                "accel_homing: %s re-home was not accepted" % axis.upper())
+        return entry
+
+    def _rehome_short_axis(self, context, axis, rail, record, minimum, current, interrupted):
+        """min_home_dist without confirm_dist: re-home an axis whose G28 travel was short.
+
+        A genuine short home (carriage already near the stop) is confirmed by
+        a second home from min_home_dist away; a false early trigger is
+        recovered by the longer re-home. Repeated short homes are an error.
+        """
+        accepted = (context["rails"].get(axis) or (None, None))[1] is record
+        first_travel = context.setdefault("first_travel", {})
+        travels = [first_travel.get(axis, record.get("travel_mm_exact"))]
+        limit = minimum
+        while not accepted or travels[-1] is None or travels[-1] < limit:
+            if len(travels) > MAX_SHORT_HOME_RETRIES:
+                raise self.printer.command_error(
+                    "accel_homing: %s homed after %s mm, less than min_home_dist %.1f mm, "
+                    "%d times. The stop was not confirmed, homing stopped"
+                    % (axis.upper(), "/".join("?" if t is None else "%.2f" % t
+                                              for t in travels), minimum, len(travels)))
+            if not current():
+                raise interrupted()
+            logging.info("accel_homing: %s homed short (travels %s mm, need %.1f mm), "
+                         "backing off %.1f mm for re-home %d of %d", axis.upper(),
+                         "/".join("?" if t is None else "%.2f" % t for t in travels),
+                         limit, minimum, len(travels), MAX_SHORT_HOME_RETRIES)
+            rail, record = self._rehome_axis(context, axis, rail, minimum, current, interrupted)
+            accepted = True
+            travels.append(first_travel.get(axis, record.get("travel_mm_exact")))
+            limit = minimum - SECOND_TOUCH_TOLERANCE
+        if len(travels) > 1:
+            logging.info("accel_homing: %s re-home accepted, stop confirmed "
+                         "(travels %s mm)", axis.upper(),
+                         "/".join("?" if t is None else "%.2f" % t for t in travels))
+
+    def _confirm_home(self, context, axis, rail, record, distance, current, interrupted):
+        """Accept a home only once a second touch triggers where an earlier one did.
+
+        The detector stops the move on one sample over its limit, so a trigger
+        can come from vibration during travel or from the start of the move.
+        The carriage backs off a known distance from the trigger, the
+        candidate, and touches again:
+
+        - The real stop triggers again after that distance: confirmed.
+        - A touch that runs past the candidate shows it was false. The new
+          trigger is the candidate.
+        - A touch that stops short was a false trigger in free space, or the
+          candidate was taken late (carriage resting on the stop, belts wound
+          up). It is repeated from the same start. Two touches from one start
+          that stop at the same place, both past the start of the move,
+          confirm that place.
+        - A touch at the stop while the move still accelerated shows the
+          back-off is too short for this machine: it grows, see
+          _lengthen_confirmation. Within the window of the candidate that
+          touch is the candidate from then on. Short of it (only after the
+          longer first back-off below) it may as well be a false trigger: the
+          candidate stays and the approaches start that much further back.
+
+        A first touch that travelled less than the confirmation distance may
+        be a home that began on the stop, its trigger late by up to that
+        travel. The back-off then goes that much further, to the confirmation
+        distance behind where the home began (as far as the rail has room),
+        so that the touch which follows is past the start of its move
+        wherever the stop is.
+
+        A trigger at the start of a move confirms nothing: those repeat at
+        the same travel. The origin is the last touch.
+        """
+        first_travel = context.setdefault("first_travel", {})
+        travels = [first_travel.get(axis, record.get("travel_mm_exact"))]
+        zone = self._start_of_move(axis, rail)
+        low, high = rail.get_range()
+        # Commanded travel the stop can still be away; a missed contact must
+        # not push for the time a whole rail takes.
+        budget = (high - low) * self.travel_margin
+        # candidate: the trigger being confirmed. expected: how far behind it
+        # the approaches start. back: how far behind the last trigger the next
+        # one starts. tried: the touches from that start which stopped short,
+        # as (travel, record, past the start of the move).
+        first, candidate, expected, tried = record, record, distance, []
+        room = self._room_behind_stop(rail)
+        short_first = travels[0] is not None and 0.0 <= travels[0] < distance
+        if short_first:
+            # That much further, as far as the rail has room behind the stop.
+            expected = max(distance, min(distance + travels[0], room))
+        back = expected
+        # allowed: how much closer than the first trigger the stop can be
+        # without a false trigger: only a first trigger that came late puts it
+        # closer, by no more than it travelled. nearer: how much closer the
+        # candidate has moved through touches that lengthened the back-off.
+        allowed = SECOND_TOUCH_TOLERANCE + (travels[0] if short_first else 0.0)
+        nearer = 0.0
+        # false_trigger: some touch was not at the stop. late: the home began
+        # on its stop, so the first trigger came late and the stop is closer.
+        # unplaced: the touch that lengthened the back-off short of the
+        # candidate, as (its distance from the start in use, record, how many
+        # short touches were remembered before it).
+        false_trigger, late, unplaced = False, False, None
+
+        def listed():
+            return "/".join("?" if t is None else "%.2f" % t for t in travels)
+
+        def within(travel, target, source):
+            return (-SECOND_TOUCH_TOLERANCE <= travel - target
+                    <= SECOND_TOUCH_TOLERANCE + self._lost_step_allowance(source))
+
+        while True:
+            if len(travels) > MAX_CONFIRM_REHOMES:
+                raise self.printer.command_error(
+                    "accel_homing: %s stop not confirmed: %d touches travelled %s mm and none "
+                    "repeated an earlier trigger from the %.1f mm confirmation distance within "
+                    "%.1f mm at steady speed. Either the trigger keeps firing away from the stop "
+                    "(threshold too close to the vibration before contact), or steps are lost "
+                    "against the stop (lower homing_speed), or the touches still accelerated at "
+                    "the stop (raise confirm_dist). Homing stopped"
+                    % (axis.upper(), len(travels), listed(), distance, SECOND_TOUCH_TOLERANCE))
+            if not current():
+                raise interrupted()
+            logging.info("accel_homing: %s backing off %.2f mm for confirmation touch %d of at "
+                         "most %d (travels %s mm)", axis.upper(), back, len(travels),
+                         MAX_CONFIRM_REHOMES, listed())
+            budget = None if budget is None or travels[-1] is None else budget - travels[-1] + back
+            context.setdefault("travel_budget", {})[axis] = (
+                None if budget is None else max(budget, 2.0 * distance + 3.0))
+            rail, record = self._rehome_axis(context, axis, rail, back, current, interrupted,
+                                             settle=True)
+            travel = first_travel.get(axis, record.get("travel_mm_exact"))
+            travels.append(travel)
+            past = travel is not None and self._past_start_of_move(record, travel, zone)
+            again = travel is not None and within(travel, expected, candidate)  # the candidate
+            repeat = travel is not None and any(  # an earlier touch from this start, also past it
+                item[2] and within(travel, item[0], item[1]) for item in tried)
+            # The touch that lengthened the back-off short of the candidate was at
+            # the stop if a later touch from its start stopped where it did; each
+            # push in between may have lost steps of its own. A short touch from
+            # before it, kept because the start could not move, does not place it.
+            strayed = unplaced is not None and travel is not None and not any(
+                within(later, *unplaced[:2])
+                for later in [item[0] for item in tried[unplaced[2]:]] + [travel])
+            if strayed and (again or (past and repeat)):
+                # This touch is at the stop, so that one stopped short of it.
+                false_trigger = True
+            if past and again:
+                # Short touches this one repeats as well were at the stop too: a
+                # first trigger that came late leaves them a little short of
+                # the back-off. Any other short touch was not at the stop, and
+                # neither was a candidate that crept closer than is allowed.
+                same = short_first and candidate is first and all(
+                    within(travel, item[0], item[1]) for item in tried)
+                false_trigger = (false_trigger or (bool(tried) and not same)
+                                 or nearer + expected - travel > allowed + 1e-9)
+                break
+            if past and repeat:
+                # Two short touches that agree put the stop closer than the
+                # candidate. Only a first trigger that came late explains that
+                # without a false trigger; after any other first touch 'allowed'
+                # is the window, which a short touch is always outside of.
+                late = len(tried) == 1 and candidate is first and expected - travel <= allowed
+                false_trigger = false_trigger or not late
+                break
+            # After a short first touch the stop lies anywhere from the
+            # confirmation distance to 'expected' from this start.
+            at_stop = again or (travel is not None
+                                and distance - SECOND_TOUCH_TOLERANCE <= travel < expected)
+            if at_stop and record.get("steady_before_trigger") is False:
+                # The stop again, but nothing is proven while the move accelerates.
+                grown = self._lengthen_confirmation(axis, rail, distance)
+                # Short touches were not at the stop, unless this touch stops short
+                # of the candidate where they did at steady speed: then they are
+                # judged with it, as the touch it replaces has just been.
+                false_trigger = false_trigger or (bool(tried) if again else strayed or not all(
+                    item[2] and within(travel, item[0], item[1]) for item in tried))
+                if again:
+                    nearer += expected - travel
+                    candidate, expected, back, tried, unplaced = record, grown, grown, [], None
+                else:
+                    # Short of the candidate: the stop if the first trigger came
+                    # late, a false trigger otherwise. The candidate stays and
+                    # the approaches start that much further back, as far as
+                    # the rail has room behind the candidate, so that any other
+                    # place still takes two touches at steady speed.
+                    moved = max(0.0, min(grown - distance, room - expected))
+                    back, expected = travel + moved, expected + moved
+                    if moved > 0.0:
+                        # The short touches of the old start say nothing from the
+                        # new one. With no room to move it they still count.
+                        tried = []
+                    unplaced = (back, record, len(tried))
+                distance = grown
+            elif travel is not None and travel < expected:
+                # Return to where this approach started and touch again.
+                back = travel
+                tried.append((travel, record, past))
+            else:
+                if (travel is not None and travel - expected
+                        > 2.0 * SECOND_TOUCH_TOLERANCE + self._lost_step_allowance(candidate)):
+                    # Ran clearly past the candidate, so that trigger was not the stop.
+                    self._note_false_cruise_trigger(axis, candidate)
+                false_trigger = True
+                candidate, expected, back, tried, unplaced = record, distance, distance, [], None
+        record["stop_confirmed"] = True
+        record["confirm_dist_mm"] = distance
+        record["confirm_travels_mm"] = tuple(None if t is None else round(t, 3) for t in travels)
+        if false_trigger:
+            self._notice("accel_homing: %s triggered away from the stop and was re-homed. Touches "
+                         "travelled %s mm; the last one repeated an earlier trigger from a known "
+                         "distance, so the stop is confirmed there. A trigger away from the stop "
+                         "means the threshold is too close to the vibration before contact: see "
+                         "'A home triggers before the stop' in the troubleshooting guide"
+                         % (axis.upper(), listed()))
+        elif late:
+            logging.info("accel_homing: %s began on its stop: the first trigger came late, and two "
+                         "touches from one start then stopped at the same place (travels %s mm). "
+                         "Stop confirmed", axis.upper(), listed())
+        else:
+            logging.info("accel_homing: %s stop confirmed by a second touch (travels %s mm)",
+                         axis.upper(), listed())
+
+    def _note_false_cruise_trigger(self, axis, record):
+        """Switch off, until restart, a cruise threshold that fired away from the stop."""
+        onset, threshold = record.get("onset_g"), record.get("threshold_g")
+        if (axis in self.cruise_suspended or record.get("cruise_threshold_active") is not True
+                or type(onset) not in (int, float) or type(threshold) not in (int, float)
+                or not onset < threshold):
+            return  # the normal threshold would have fired on that sample too
+        self.cruise_suspended.add(axis)
+        self._notice("accel_homing: %s cruise threshold %s g fired mid-travel on a %s g reading that "
+                     "the %s g threshold would have ignored. Ordinary homes of %s run without a "
+                     "cruise threshold until Klipper restarts; calibrate %s again, or set "
+                     "%s_cruise_threshold: 0"
+                     % (axis.upper(), record.get("cruise_threshold_g"), onset, threshold,
+                        axis.upper(), axis.upper(), axis))
+
+    def _notice(self, message):
+        """Console line that must never fail a home."""
+        logging.info(message)
+        try:
+            self.printer.lookup_object("gcode").respond_info(message)
+        except Exception:
+            logging.exception("accel_homing: could not report a homing notice")
+
+    def _check_back_off_range(self, axis, target, low, high):
+        # Kalico's retract fails a target outside the rail limits; never clamp.
+        if target < low - 1e-9 or target > high + 1e-9:
+            raise self.printer.command_error(
+                "accel_homing: Move out of range: %s back-off target %.3f outside %.3f..%.3f"
+                % (axis.upper(), target, low, high))
+
     def release_workflow_home(self, axis, source_record, distance, session):
         """Release only a terminal workflow home after its caller qualifies it."""
         if (self.workflows.session is not session or session.get("state") != "running"
@@ -827,10 +1590,15 @@ class BeaconAccelHoming:
     def _trigger_command(self, stepper_mcu):
         command = self.trigger_cmds.get(stepper_mcu)
         if command is None:
-            queue = stepper_mcu.alloc_command_queue()
+            queue = self.trigger_queues[stepper_mcu] = stepper_mcu.alloc_command_queue()
             command = stepper_mcu.lookup_command(TRIGGER_CMD, cq=queue)
             self.trigger_cmds[stepper_mcu] = command
         return command
+
+    def _stop_queue(self, stepper_mcu):
+        """The dedicated queue the stop command of this MCU is sent on."""
+        self._trigger_command(stepper_mcu)
+        return self.trigger_queues[stepper_mcu]
 
     def _attach_beacon(self):
         error = self.printer.config_error
@@ -936,6 +1704,8 @@ class BeaconAccelHoming:
                 return json.loads(json.dumps(validate_axis_mapping(mapping, axis), allow_nan=False))
             except (ValueError, TypeError) as exc:
                 raise self.printer.command_error("accel_homing: invalid axis mapping: %s" % exc)
+        if getattr(self.workflows, "gentle_homing", False):
+            raise self.printer.command_error("accel_homing: gentle homing requires a qualified axis mapping")
         session = self.workflows.session
         if (isinstance(session, dict) and session.get("mode") == "calibration"
                 and not session.get("beta") and not session.get("experiment")):
@@ -946,14 +1716,14 @@ class BeaconAccelHoming:
         return (tuple(params.get("_native_decode_previous", self.native_decode_previous)),
                 params.get("_native_clip_values", getattr(self.helper, "_clip_values", None)))
 
-    def _signal_quality(self, scope, count_g=None, clips=None, mapping=None):
+    def _signal_quality(self, scope, count_g=None, clips=None, mapping=None, selected_axis=None):
         mapping = self._capture_axes_mapping() if mapping is None else mapping
         if self.backend is None:
             clips = getattr(self.helper, "_clip_values", None) if clips is None else clips
             clips = native_clip_limits(clips) if clips is not None else None
         return _SignalQuality(self.backend is None, mapping,
                               self.session_scale["scale"] / 1000.0 if count_g is None else count_g,
-                              self.full_scale_g, clips, scope)
+                              self.full_scale_g, clips, scope, selected_axis)
 
     def _observe_response(self, attempt, params, original, count):
         identity = (params["start_clock"], params["delta_clock"], count)
@@ -962,7 +1732,7 @@ class BeaconAccelHoming:
         if attempt.signal_quality is None:
             clips = self._native_decode_context(params)[1] if self.backend is None else None
             attempt.signal_quality = self._signal_quality("armed_response", attempt.count_g, clips,
-                                                          attempt.capture_axes_map)
+                                                          attempt.capture_axes_map, attempt.quality_axis)
         for number in range(count):
             attempt.signal_quality.observe(original[number * 3:number * 3 + 3],
                 (params["start_clock"], params["delta_clock"], number, count))
@@ -1020,6 +1790,10 @@ class BeaconAccelHoming:
             self.saved_accel = accel
             self._set_accel(self.homing_accel)
 
+    def _ramp_accel(self):
+        accel = self.toolhead.get_max_velocity()[1]
+        return min(accel, self.homing_accel) if self.homing_accel else accel
+
     def _restore_accel(self):
         if self.saved_accel is not None:
             accel, self.saved_accel = self.saved_accel, None
@@ -1042,6 +1816,7 @@ class BeaconAccelHoming:
             self.preparation = None
         self.preparing = False
         self.session_axes = {}
+        self.stall_guard.exit()
         self.reactor.update_timer(self.idle_timer, self.reactor.NEVER)
         state = self.beta_capture
         keep_tail = (beta_tail and state is not None and not state.get("cancelled")
@@ -1114,16 +1889,34 @@ class BeaconAccelHoming:
         self.session_axes = axes
         self.passes = 0
         self.recent.clear()
-        self.tail = self.last_pass = None
+        self.tail = self.last_pass = self.first_pass = None
         self.homed_before = self._homed_at_stop(*list(axes.items())[0])
+        # Klipper applies the forced start position only after this event.
+        axis, rail = list(axes.items())[0]
+        self.start_homed, self.start_believed_distance = self._homed(axis), None
+        if self.start_homed and hasattr(self.toolhead, "get_position"):
+            info = rail.get_homing_info()
+            position = self.toolhead.get_position()[AXES[axis]]
+            distance = (info.position_endstop - position if info.positive_dir
+                        else position - info.position_endstop)
+            if math.isfinite(distance):
+                self.start_believed_distance = distance
         self.homing_active = True
         self.last_activity = started = self.reactor.monotonic()
         self.reactor.update_timer(self.idle_timer, started + 0.5)
         self.preparing = True
         try:
             self._limit_accel()
-            self._enable_motors(list(axes)[0])
+            enabled_at = self._enable_motors(list(axes)[0], settle=False)
             self._back_off_others(list(axes)[0])
+            if enabled_at is not None:
+                # The motors settle while another axis backs off its stop and
+                # that move settles, not before it: both waits end together.
+                queued = self.toolhead.get_last_move_time() - enabled_at
+                if queued <= 0.0:
+                    self.toolhead.dwell(self.enable_settle_time)
+                elif queued < self.enable_settle_time:
+                    self.toolhead.dwell(self.enable_settle_time - queued)
             if not self.homing_active or self.session_axes is not axes:
                 raise self.printer.command_error("accel_homing: homing preparation cancelled")
             self.last_batch = None
@@ -1156,11 +1949,12 @@ class BeaconAccelHoming:
         except Exception:
             return None
 
-    def _enable_motors(self, axis):
+    def _enable_motors(self, axis, settle=True):
         """Switch on the motors of the homing move before the resting reading.
         Klipper switches a motor on with its first step, and the snap of motors
         that were off (after M84 or a failed home) fired the trigger at the start
-        of the move."""
+        of the move. Returns the print time they switch on at, None if all were
+        on. Without settle the caller lets enable_settle_time pass after it."""
         stepper_enable = self.printer.lookup_object("stepper_enable", None)
         kin = self.toolhead.get_kinematics()
         if stepper_enable is None or kin is None:
@@ -1182,14 +1976,16 @@ class BeaconAccelHoming:
             line.motor_enable(print_time)
         logging.info("beacon_accel_homing: switched on %d motors before homing %s",
                      len(lines), axis.upper())
-        self.toolhead.dwell(self.enable_settle_time)
+        if settle:
+            self.toolhead.dwell(self.enable_settle_time)
+        return print_time
 
     def _back_off_others(self, homing_axis):
         """Move axes this module homed off their stops before homing another one.
         An axis left pushed into its stop keeps the belts and the gantry loaded,
         which disturbs the next axis (false triggers, lost steps)."""
         others = [(axis, rail) for axis, rail in self.rails_by_axis.items()
-                  if axis != homing_axis and self.back_off_dist and self._homed(axis)]
+                  if axis != homing_axis and self.back_off_dist[axis] and self._homed(axis)]
         if not others:
             return
         coord, speeds = [None, None, None], []
@@ -1199,12 +1995,14 @@ class BeaconAccelHoming:
             away = -1.0 if info.positive_dir else 1.0
             # Distance from the stop into the travel range, negative past the stop.
             free = (position[AXES[axis]] - info.position_endstop) * away
-            if free >= self.back_off_dist - 0.01:
+            distance = self.back_off_dist[axis]
+            if free >= distance - 0.01:
                 continue
             low, high = rail.get_range()
-            target = info.position_endstop + away * self.back_off_dist
-            coord[AXES[axis]] = min(max(target, low), high)
-            speeds.append(getattr(info, "retract_speed", None) or info.speed)
+            target = info.position_endstop + away * distance
+            self._check_back_off_range(axis, target, low, high)
+            coord[AXES[axis]] = target
+            speeds.append(_back_off_speed(info, self.workflows))
         if speeds:
             self.toolhead.manual_move(coord, min(speeds))
             # Let the gantry settle before the resting reading is taken.
@@ -1241,6 +2039,13 @@ class BeaconAccelHoming:
                 and attempt is not None and attempt.axis in self.session_axes
                 and any(rail is self.session_axes[attempt.axis] for rail in rails)):
             record = attempt.record
+            context.setdefault("homed", {})[attempt.axis] = (
+                self.session_axes[attempt.axis], record)
+            # A second touch only travels the retract; the first pass is the
+            # approach that min_home_dist judges.
+            first = self.first_pass
+            source = first.record if first is not None and first.axis == attempt.axis else record
+            context.setdefault("first_travel", {})[attempt.axis] = source.get("travel_mm_exact")
             accepted = (attempt.reason == "impact" and
                         (record.get("moving") or record.get("motion_seen")
                          or record.get("impact_metric") in ("xyz_magnitude", "mapped_axis"))) or (
@@ -1275,15 +2080,26 @@ class BeaconAccelHoming:
             self.toolhead.wait_moves()
             if not self.homing_active or self.session_axes is not session_axes:
                 raise self.printer.command_error("accel_homing: homing preparation cancelled")
+            axis = next(iter(self.session_axes))
+            # The toolhead stands still: collect garbage now if it is due, and
+            # hold collection until this move is disarmed. EXPERIMENT applies
+            # its own GC_GUARD choice to its homes.
+            experiment = getattr(self.workflows, "_experimental_home", None)
+            if experiment is None or not experiment(axis):
+                self.stall_guard.enter()
+            self.push_limit.begin_reference(axis)
             started = self.reactor.monotonic()
             cutoff = self.main_mcu.estimated_print_time(started)
-            axis = next(iter(self.session_axes))
             count_g = self.session_scale["scale"] / 1000.0
+            selected = (self._detection_mapping(axis)
+                        if getattr(self.workflows, "gentle_homing", False) else None)
+            raw_index = self._capture_axes_mapping()[selected["source_axis"]][0] if selected is not None else None
             reference = QuietReference(axis, cutoff, self.baseline_time,
                                        self._reference_noise_limit(axis) / count_g,
                                        threshold_g=self.threshold_g[axis],
-                                       require_quiet=not (self.workflows.calibration_reference(axis)
-                                                          or self._uses_vector_detector(axis)))
+                                       selected_mapping=selected, raw_index=raw_index,
+                                       require_quiet=(selected is None and not (
+                                           self.workflows.calibration_reference(axis) or self._uses_vector_detector(axis))))
             with self.lock:
                 self.recent.clear()
                 self.tail = None
@@ -1324,7 +2140,11 @@ class BeaconAccelHoming:
         count_g = self.session_scale["scale"] / 1000.0
         mapping = ([(0, 1), (1, 1), (2, 1)] if self.backend is not None
                    else self.helper.config.axes_map)
+        selected = (reference.selected_mapping if reference is not None else
+                    self.capture_projection[0] if self.capture_projection is not None else None)
         def mapped(values):
+            if selected is not None:
+                return {axis: round(values[0] * count_g, 6)}
             return {name: round(values[index] * count_g, 6)
                     for name, (index, sign) in zip(("x", "y", "z"), mapping)}
         with self.lock:
@@ -1336,6 +2156,7 @@ class BeaconAccelHoming:
             proof_noise = self._reference_motion_noise(reference, bases, axis)
             self.baseline_status = {
                 "axis": axis, "phase": phase, "result": result,
+                **({"selected_sensor_axis": "xyz"[selected["source_axis"]]} if selected is not None else {}),
                 "quiet_range_enforced": reference is None or reference.require_quiet,
                 "motion_proof_noise_bound_g": None if proof_noise is None else mapped(proof_noise),
                 "quiet_samples": 0 if reference is None else reference.count,
@@ -1378,7 +2199,8 @@ class BeaconAccelHoming:
 
     def _uses_vector_detector(self, axis):
         profile = getattr(self, "experimental_profile", None)
-        return (isinstance(profile, dict) and profile.get("axis") == axis
+        return (self.filter_settings(axis) != DISABLED
+                or isinstance(profile, dict) and profile.get("axis") == axis
                 or self.workflows.simple_detection(axis))
 
     def _configure_experimental(self, attempt):
@@ -1386,6 +2208,22 @@ class BeaconAccelHoming:
         observing = getattr(self.workflows, "_experimental_home", None)
         attempt.experimental_observe = (profile is not None or
             bool(observing is not None and observing(attempt.axis)))
+        session = getattr(self.workflows, "session", None)
+        experiment = session.get("experiment") if isinstance(session, dict) else None
+        if (attempt.experimental_observe and isinstance(experiment, dict)
+                and experiment.get("impact_metric") == "mapped_axis"):
+            if attempt.axis_mapping is None or profile is not None:
+                raise self.printer.command_error(
+                    "accel_homing: mapped comparison requires its mapped detector without an XYZ profile")
+            maximum = experiment.get("max_sample_age_s")
+            if (type(maximum) not in (int, float) or not math.isfinite(maximum)
+                    or not .001 <= maximum <= .5):
+                raise self.printer.command_error("accel_homing: invalid mapped comparison sample age limit")
+            if attempt.mapped_compare_max_age_s is None:
+                attempt.mapped_compare_max_age_s = maximum
+                attempt.experimental_envelope.update(
+                    max_sample_age_s=maximum, sample_age_limit_enforced=True,
+                    age_observation="current_host_dispatch", detector_metric="mapped_axis")
         if profile is None or attempt.experimental is not None:
             return
         if attempt.axis_mapping is not None:
@@ -1411,6 +2249,76 @@ class BeaconAccelHoming:
         attempt.experimental_raw_limit2 = attempt.limit_raw * attempt.limit_raw
         attempt.vector_mode = True
 
+    def filter_settings(self, axis):
+        return dict(self.notch_profiles[axis])
+
+    def _prepare_notch(self, attempt, reference):
+        settings = self.filter_settings(attempt.axis)
+        if settings == DISABLED:
+            return
+        rate = (reference.count - 1) / (reference.last - reference.first)
+        try:
+            attempt.notch = CausalNotch(settings, rate)
+        except ValueError as exc:
+            raise self.printer.command_error("accel_homing: %s" % exc)
+        self.workflows.check_filter_rate(attempt.axis, rate)
+
+    @staticmethod
+    def _filter_metadata(attempt):
+        if attempt.notch is None:
+            return dict(DISABLED)
+        result = attempt.notch.metadata()
+        result.update(impact_metric=BeaconAccelHoming._impact_metric(attempt),
+                      coordinate_frame="configured_sensor_stream",
+                      axis_mapping=(None if attempt.axis_mapping is None else
+                                    json.loads(json.dumps(attempt.axis_mapping))))
+        return result
+
+    def _filter_packet_valid(self, attempt, params, count, skip=0):
+        start, interval = self._batch_timing(params, count)
+        rate = attempt.notch.rate
+        if interval <= 0:
+            return False
+        first = start + skip * interval
+        if self.backend is None:
+            # Clock synchronization may adjust the print-time offset between
+            # callbacks. Sensor-clock differences preserve continuity through
+            # those adjustments and through the 32-bit clock wrap. A single
+            # packet period carries native timestamp jitter; the span of two
+            # consecutive packets must still match the filter rate.
+            if abs(1.0 / (interval * rate) - 1) > BEACON_BATCH_INTERVAL_TOLERANCE:
+                return False
+            ticks = params["delta_clock"] / (count - 1.0)
+            first_clock = params["start_clock"] + skip * ticks
+            end_clock = params["start_clock"] + params["delta_clock"]
+            if attempt.filter_last_clock is not None:
+                gap = ((first_clock - attempt.filter_last_clock) % 0x100000000) / ticks
+                previous_clock, previous_count = attempt.filter_last_packet
+                span = ((end_clock - previous_clock) % 0x100000000) / self.beacon_freq
+                if (abs(gap - 1) > BEACON_BATCH_INTERVAL_TOLERANCE or span <= 0
+                        or not same_rate((previous_count + count - 1) / span, rate)):
+                    return False
+            attempt.filter_last_packet = (params["start_clock"], count)
+            attempt.filter_last_clock = end_clock & 0xFFFFFFFF
+        else:
+            if not same_rate(1.0 / interval, rate):
+                return False
+            if (attempt.filter_last_time is not None
+                    and abs((first - attempt.filter_last_time) / interval - 1.0) > 0.02):
+                # Same acceptance as the offline gentle analysis of decoded
+                # batches: one isolated boundary interval may deviate up to
+                # twice the rate tolerance if both two-period spans agree.
+                tolerance = RATE_TOLERANCE + 1e-8
+                boundary = (first - attempt.filter_last_time) * rate
+                previous = attempt.filter_last_interval
+                if (abs(boundary - 1) > 2 * tolerance or previous is None
+                        or any(abs((boundary + neighbor * rate) / 2 - 1) > tolerance
+                               for neighbor in (previous, interval))):
+                    return False
+            attempt.filter_last_interval = interval if count - skip > 1 else None
+        attempt.filter_last_time = start + (count - 1) * interval
+        return True
+
     def _reference_noise_limit(self, axis):
         original = BASELINE_NOISE_RATIO * self.threshold_g[axis]
         floor = (min(NATIVE_BASELINE_NOISE_FLOOR, self.threshold_g[axis])
@@ -1419,7 +2327,7 @@ class BeaconAccelHoming:
 
     def _reference_motion_noise(self, reference, bases, axis):
         """Measured envelope for calibration and expanded quiet references."""
-        if reference is None or bases is None or self._uses_vector_detector(axis):
+        if reference is None or bases is None or reference.raw_index is not None or self._uses_vector_detector(axis):
             return None
         original = BASELINE_NOISE_RATIO * self.threshold_g[axis] / (self.session_scale["scale"] / 1000.0)
         if reference.require_quiet and not any(
@@ -1504,11 +2412,15 @@ class BeaconAccelHoming:
                 values = original if decoded is None else tuple(decoded[number * 3:number * 3 + 3])
                 if not all(math.isfinite(value) for value in values):
                     return "invalid_data"
+                if reference.raw_index is not None:
+                    values = (values[reference.raw_index],)
+                    original = original[reference.raw_index]
                 reference_error = reference.add(when, values,
                     (original, (params["start_clock"], params["delta_clock"], number, count)))
                 if reference_error is not None:
                     return reference_error
                 reference.last_receipt_time = now
+        self.push_limit.note_delivery("batch", start + (count - 1) * interval)
         return None
 
     def _handle_move_end(self, hmove):
@@ -1525,15 +2437,37 @@ class BeaconAccelHoming:
         record["travel_mm"] = None if travel is None else round(abs(travel), 3)
         record["travel_mm_exact"] = None if travel is None else abs(travel)
         record["trigger_travel_mm_signed"] = travel
-        record["halt_travel_mm_signed"] = self._travel(positions, attempt.axis, halt=True)
+        record["halt_travel_mm_signed"] = halt = self._travel(positions, attempt.axis, halt=True)
         attempt.halt_delta = self._travel(positions, attempt.axis, halt=True)
+        post = (None if travel is None or halt is None or not math.isfinite(halt - travel)
+                else round(abs(halt - travel), 3))
+        record["post_trigger_mm"] = post
+        believed = record.get("believed_distance_to_stop_mm")
+        record["believed_minus_trigger_travel_mm"] = (
+            None if believed is None or travel is None or not math.isfinite(travel)
+            else round(believed - abs(travel), 3))
+        record["steady_before_trigger"] = self._steady_before_trigger(attempt, record)
+        record["lost_steps"] = self._lost_step_check(attempt, record, travel)
         self.last_pass = attempt
+        if attempt.pass_no == 1:
+            self.first_pass = attempt
         if getattr(self, "troubleshoot", None) is not None:
             self._troubleshoot_home_end(attempt, hmove, diagnostic_time)
         self.workflows.note_calibration_halt(record, positions)
         self.workflows.check_home_result(record)
         logging.info("beacon_accel_homing: %s, %.4f s after arm", describe(record),
                      record["trigger_after_arm_s"] or 0.0)
+        speed = attempt.effective_speed if post is not None and post > POST_TRIGGER_NOTICE_MM else None
+        if record.get("result") == "impact" and speed:
+            try:
+                self.printer.lookup_object("gcode").respond_info(
+                    "accel_homing: %s pass %d: after contact the motor was still commanded"
+                    " %.2f mm into the stop (about %.0f ms at %.0f mm/s). This is where steps"
+                    " are lost. A lower %s reduces it."
+                    % (attempt.axis.upper(), attempt.pass_no, post, post / speed * 1000.0, speed,
+                       "homing_speed" if attempt.pass_no == 1 else "second_homing_speed"))
+            except Exception:
+                logging.exception("accel_homing: could not report the post-contact travel")
         if travel is not None:
             travel = abs(travel)
         if attempt.reason != "impact" or travel is None:
@@ -1551,6 +2485,63 @@ class BeaconAccelHoming:
                     " of about %.1f mm. The trigger was not at the stop, homing stopped"
                     % (attempt.axis.upper(), travel,
                        min(dists) if travel < min(dists) else max(dists)))
+
+    def _lost_step_period(self, axis):
+        """Travel of this axis when one of its motors is off by 4 full steps, or None."""
+        try:
+            kin = self.toolhead.get_kinematics()
+            settings = self.printer.lookup_object("configfile").get_status(
+                self.reactor.monotonic())["settings"]
+            steppers = kin.get_steppers()
+            rest = {stepper.get_name(): 0.0 for stepper in steppers}
+            origin = kin.calc_position(rest)[AXES[axis]]
+            shifts = []
+            for stepper in steppers:
+                microsteps = settings[stepper.get_name().lower()]["microsteps"]
+                moved = dict(rest)
+                moved[stepper.get_name()] = 4.0 * microsteps * stepper.get_step_dist()
+                shift = abs(kin.calc_position(moved)[AXES[axis]] - origin)
+                if math.isfinite(shift) and shift > 1e-9:
+                    shifts.append(shift)
+            return min(shifts) if shifts else None
+        except Exception:
+            return None
+
+    def _lost_step_check(self, attempt, record, travel):
+        """Compare a home that began at a known position with the motors' step grid.
+
+        A motor that loses steps ends up whole electrical cycles away, 4 full
+        steps each. A home whose travel differs from the distance its start
+        position gave by one to three of them says so on the console.
+        Diagnostic only: nothing about the home changes.
+        """
+        believed = record.get("believed_distance_to_stop_mm")
+        if (attempt.pass_no != 1 or record.get("result") != "impact" or travel is None
+                or type(believed) not in (int, float) or not math.isfinite(believed)
+                or believed <= 0.0 or not math.isfinite(travel)):
+            return None
+        difference = abs(travel) - believed
+        period = self._lost_step_period(attempt.axis)
+        periods = lost_step_periods(difference, period)
+        context = self.ordinary_home
+        if periods is not None and difference < 0.0 and context is not None and context.get("verifying"):
+            # A touch that stops short of the one before it is a trigger that
+            # came late or early; the confirmation judges that.
+            periods = None
+        result = {"difference_mm": round(difference, 3),
+                  "period_mm": None if period is None else round(period, 4), "periods": periods}
+        if periods is not None:
+            self._notice(
+                "accel_homing: %s travelled %.2f mm %s to the stop than its position said (%.2f mm"
+                " instead of %.2f mm). %d x 4 full steps of a motor is %.2f mm on this axis: steps"
+                " were probably lost since that position was set%s. This home is taken from its own"
+                " trigger. See 'The axis loses position or skips steps after homing' in the"
+                " troubleshooting guide"
+                % (attempt.axis.upper(), abs(difference), "further" if difference > 0.0 else "less",
+                   abs(travel), believed, periods, periods * period,
+                   ", most likely while the home before pushed into the stop"
+                   if difference > 0.0 else ""))
+        return result
 
     def _travel(self, positions, axis, halt=False):
         """Signed distance moved along the homing axis until the trigger (or the
@@ -1582,6 +2573,13 @@ class BeaconAccelHoming:
         if self.passes == 1:
             low, high = rail.get_range()
             travel, speed = (high - low) * self.travel_margin, info.speed
+            context = self.ordinary_home
+            if context is not None and context.get("verifying"):
+                # A confirmation touch: the stop cannot be further away than
+                # what the touches before it have left of the rail.
+                budget = context.get("travel_budget", {}).get(axis)
+                if budget is not None:
+                    travel = min(travel, budget)
         else:
             retract = max(info.retract_dist, getattr(info, "min_home_dist", 0.0) or 0.0)
             travel, speed = 2.0 * retract + 3.0, info.second_homing_speed
@@ -1607,6 +2605,9 @@ class BeaconAccelHoming:
                                              % axis)
         axis_mapping = self._detection_mapping(axis)
         capture_axes_map = self._capture_axes_mapping()
+        projection = self.capture_projection
+        if projection is not None and (projection[0] != axis_mapping or projection[1] != capture_axes_map):
+            raise self.printer.command_error("accel_homing: selected capture mapping changed before arming")
         vector_mode = axis_mapping is not None or self._uses_vector_detector(axis)
         if vector_mode:
             limit_squared = limit_raw * limit_raw
@@ -1626,6 +2627,9 @@ class BeaconAccelHoming:
         with self.lock:
             reference = self.preparation
             bases = reference.baseline() if reference is not None and reference.axis == axis else None
+            if (reference is not None and reference.selected_mapping is not None
+                    and (reference.selected_mapping != axis_mapping or reference.raw_index != index)):
+                raise self.printer.command_error("accel_homing: selected mapping changed during the homing reference")
             result = ("missing_before_arm" if reference is None else
                       "calibration_reference_outside_trial" if not reference.require_quiet
                       and not (self.workflows.calibration_reference(axis)
@@ -1659,11 +2663,24 @@ class BeaconAccelHoming:
                           index, map_sign, direction, limit_raw, count_g)
         attempt.vector_mode = vector_mode
         attempt.axis_mapping = axis_mapping
+        if getattr(self.workflows, "gentle_homing", False):
+            attempt.quality_axis = axis_mapping["source_axis"]
         attempt.capture_axes_map = capture_axes_map
+        attempt.capture_sensor_context = json.loads(json.dumps(self.noise_sensor_context(), allow_nan=False))
         if self.backend is not None:
             attempt.driver_axes_map = self.backend.axes_map_snapshot()
+        if vector_mode:
+            attempt.reference_sampling = {
+                "sample_rate_hz": (reference.count - 1) / (reference.last - reference.first),
+                "sample_rate_source": "fresh_reference_timestamps",
+                "reference_sample_count": reference.count,
+                "reference_first_time_s": reference.first, "reference_last_time_s": reference.last,
+                "reference_validation": {"source": "live_prepare_reference_check",
+                    "clock_domain": "main_mcu_print_time", "result": "ready",
+                    "time_s": now, "scheduled_arm_time_s": print_time}}
+        self._prepare_notch(attempt, reference)
         reference_quality = self._signal_quality("stationary_reference", count_g,
-                                                  mapping=capture_axes_map)
+                                                  mapping=capture_axes_map, selected_axis=attempt.quality_axis)
         for observation in reference._observations:
             if observation is not None:
                 reference_quality.observe(*observation)
@@ -1693,13 +2710,46 @@ class BeaconAccelHoming:
                 except Exception:
                     pass
             attempt.expected_travel = abs(attempt.start_position - info.position_endstop)
+        if self.passes == 1:
+            attempt.believed_distance = self.start_believed_distance
         self._configure_experimental(attempt)
+        if self.passes == 1 and attempt.experimental is None:
+            # The start of the move shakes the sensor more than steady travel.
+            # Only samples after the ramp has settled use the lower limit.
+            attempt.cruise_clock = beacon_mcu.print_time_to_clock(
+                print_time + speed / accel + CRUISE_SETTLE) & 0xFFFFFFFF
+            # A re-home verifies a trigger, so it keeps the normal threshold.
+            # So does an axis whose cruise threshold already fired mid-travel.
+            context = self.ordinary_home
+            verifying = context is not None and context.get("verifying")
+            # Calibration tests its own candidate, whatever ordinary homes showed.
+            session = self.workflows.session
+            calibrating = isinstance(session, dict) and session.get("mode") == "calibration"
+            cruise = (0.0 if verifying or (axis in self.cruise_suspended and not calibrating)
+                      else self.workflows.cruise_threshold(axis))
+            if cruise and cruise < threshold:
+                attempt.cruise_limit_raw = cruise / count_g
+        if self.push_limit.enabled(axis):
+            raw = None if self.backend is None else self.backend.raw_stop
+            path = "raw" if raw is not None and raw.live_for(attempt) else "batch"
+            attempt.lease_duration, problem, notice = self.push_limit.check(
+                axis, speed, path, checking=raw is not None and raw.checking_for(attempt),
+                longest=self.stream_timeout)
+            if problem is not None:
+                self._end_session()
+                raise self.printer.command_error("accel_homing: %s" % problem)
+            if notice is not None:
+                self._notice(notice)
         return attempt
 
     def arm(self, attempt):
         if attempt.capture_axes_map is None:
             attempt.capture_axes_map = self._capture_axes_mapping()
+        if attempt.capture_sensor_context is None:
+            attempt.capture_sensor_context = json.loads(json.dumps(self.noise_sensor_context(), allow_nan=False))
         self._configure_experimental(attempt)
+        if self.backend is not None:
+            self.backend.raw_stop.prepare(attempt)
         attempt.last_data = self.last_activity = self.reactor.monotonic()
         with self.lock:
             self.tail = None
@@ -1720,9 +2770,16 @@ class BeaconAccelHoming:
             if attempt is not None:
                 attempt.done = True
         self.reactor.update_timer(self.watchdog, self.reactor.NEVER)
+        self.stall_guard.exit()
         self.last_activity = self.reactor.monotonic()
         if attempt is not None:
+            if attempt.reason is None and getattr(self, "contact_timing_observer", None) is not None:
+                try:
+                    attempt.last_capture_time_at_disarm = self.last_captured_sample_time(attempt)
+                except Exception:
+                    logging.exception("accel_homing: could not timestamp the final armed batch")
             self._record(attempt)
+            self.mcu_trigger.release(attempt)
             self.pending_move = attempt
             if attempt.onset_batch is not None:
                 self.tail = attempt
@@ -1734,7 +2791,18 @@ class BeaconAccelHoming:
                 pass_no=None if attempt is None else attempt.pass_no,
                 arm_print_time_s=None if attempt is None else attempt.arm_time,
                 result_code=result, host_monotonic_s=self._troubleshoot_now())
-        if result >= mcu.MCU_trsync.REASON_COMMS_TIMEOUT:
+        timed_out = result >= mcu.MCU_trsync.REASON_COMMS_TIMEOUT
+        lease = getattr(attempt, "lease", None)
+        if lease is not None:
+            self.push_limit.finished(attempt, timed_out)
+            if timed_out:
+                raise self.printer.command_error(
+                    "accel_homing: %s on %s, homing stopped. It had no renewal for %.1f ms"
+                    " (push limit %.12g mm at %.12g mm/s): the data arrived late or the host"
+                    " paused. See ACCEL_HOMING_STATUS"
+                    % (FAILURES["push_limit"], endstop.axis.upper(), lease.duration * 1000.0,
+                       lease.duration * attempt.effective_speed, attempt.effective_speed))
+        if timed_out:
             raise self.printer.command_error("Communication timeout during homing")
         if attempt is not None and attempt.reason in FAILURES:
             detail = ("; " + describe_motion_proof(self._motion_proof_status(attempt))
@@ -1765,7 +2833,7 @@ class BeaconAccelHoming:
             return attempt.arm_time
         if attempt.onset_batch is None:
             return 0.0
-        return self.onset_time(attempt)
+        return max(attempt.arm_time, self.onset_time(attempt) - self.onset_lead(attempt))
 
     def _commanded_speed(self, attempt, print_time, window=COMMAND_WINDOW):
         """Stepper speed along the move at a print time, from the step history."""
@@ -2021,6 +3089,10 @@ class BeaconAccelHoming:
                     return
                 attempt.done = True
                 attempt.reason = reason
+                if attempt.stop_sent:
+                    # The fast stop already requested it; keep its request time.
+                    return
+                attempt.stop_sent = True
                 if getattr(self, "troubleshoot", None) is None:
                     attempt.endstop.trigger(code)
                 else:
@@ -2032,15 +3104,39 @@ class BeaconAccelHoming:
                         returned = True
                     finally:
                         diagnostic = (before, self._troubleshoot_now(), returned)
-            if attempt.motion_deadline is not None or self.backend is not None:
-                # Preserve the existing observation before the optional sink.
-                try:
-                    attempt.request_time = self.main_mcu.estimated_print_time(self.reactor.monotonic())
-                except Exception:
-                    attempt.request_time = None
+            # Preserve the existing observation before the optional sink.
+            try:
+                attempt.request_time = self.main_mcu.estimated_print_time(self.reactor.monotonic())
+            except Exception:
+                attempt.request_time = None
         finally:
             if diagnostic is not None:
                 self._troubleshoot_stop(attempt, reason, code, *diagnostic)
+
+    def request_stop_early(self, attempt):
+        """Send the stop of an armed move without ending its detection.
+
+        The batch detector keeps running on the same samples: it still has to
+        find the onset, and still raises every data fault. Serial thread."""
+        with self.lock:
+            if attempt.done or attempt is not self.attempt or attempt.stop_sent:
+                return False
+            attempt.stop_sent = True
+            attempt.endstop.trigger(mcu.MCU_trsync.REASON_ENDSTOP_HIT)
+        try:
+            attempt.request_time = self.main_mcu.estimated_print_time(self.reactor.monotonic())
+        except Exception:
+            attempt.request_time = None
+        return True
+
+    def await_early_stop(self):
+        attempt = self.attempt
+        if attempt is not None and self.backend is not None:
+            self.backend.raw_stop.await_validation(attempt)
+            self.mcu_trigger.await_validation(attempt)
+
+    def fail_unconfirmed_stop(self, attempt, reason):
+        self._fire(attempt, reason, mcu.MCU_trsync.REASON_HOST_REQUEST)
 
     def _troubleshoot_now(self):
         try:
@@ -2067,6 +3163,7 @@ class BeaconAccelHoming:
                 threshold_raw=attempt.limit_raw, threshold_g=attempt.limit_raw * attempt.count_g,
                 raw_axis_index=attempt.index, map_sign=attempt.map_sign,
                 vector_mode=attempt.vector_mode, speed_mm_s=attempt.effective_speed,
+                signal_filter=self._filter_metadata(attempt),
                 accel_mm_s2=attempt.effective_accel,
                 start_position_mm=getattr(attempt, "troubleshoot_start_position", None),
                 axis_start_position_mm=attempt.start_position,
@@ -2311,15 +3408,20 @@ class BeaconAccelHoming:
                 self._inspect_batch(params)
             else:
                 self._inspect_batch(params, trace)
+            attempt = self.attempt
+            if (attempt is not None and attempt.lease is not None and not attempt.done
+                    and attempt.last_end_clock is not None
+                    and attempt.last_end_clock != attempt.lease_clock):
+                # The detector found this batch quiet: the steppers may run on.
+                attempt.lease_clock = attempt.last_end_clock
+                self.push_limit.renew(attempt, self.clock_to_time(attempt.last_end_clock))
         finally:
             # Optional raw references are retained only after detector/trigger
             # processing.  Conversion for charts is deferred to stop_capture.
             if self.capture_batches is not None:
                 self._capture_batch(params)
             if native_owned:
-                data = params["data"]
-                raw = (data if isinstance(data, tuple) else
-                       tuple(v for row in SAMPLE.iter_unpack(data) for v in row))
+                raw = flat_values(params["data"])
                 if raw:
                     try:
                         decoded = (decode_native_values(raw, *self._native_decode_context(params))
@@ -2405,7 +3507,9 @@ class BeaconAccelHoming:
         now = params.get("#receive_time") or self.reactor.monotonic()
         attempt = self.attempt
         experimental = attempt is not None and attempt.experimental is not None
-        if self.backend is None and not experimental:
+        comparison = attempt is not None and attempt.mapped_compare_max_age_s is not None
+        current_age_check = experimental or comparison
+        if self.backend is None and not current_age_check:
             self.last_batch = now
         if trace is not None:
             trace["stage"] = "unarmed" if attempt is None else "armed"
@@ -2421,9 +3525,10 @@ class BeaconAccelHoming:
                             return
                 if self.backend is not None:
                     self.last_batch = now
-                self.recent.append(data)
+                if not getattr(self.workflows, "gentle_homing", False):
+                    self.recent.append(data)
             return
-        if self.backend is None and not experimental:
+        if self.backend is None and not current_age_check:
             attempt.last_data = now
         if attempt.done:
             if trace is not None:
@@ -2443,7 +3548,7 @@ class BeaconAccelHoming:
         # The configured adapter validates full-precision source rows first.
         # Direct detector replays still validate before refreshing liveness.
         direct_generic = self.backend is not None and "_sample_start_time_s" not in params
-        strict = strict_native or direct_generic or experimental
+        strict = strict_native or direct_generic or current_age_check
         width = 3 if isinstance(data, tuple) else 6
         if ((strict and (not math.isfinite(interval) or interval <= 0.0))
                 or (direct_generic and len(data) % width)):
@@ -2498,19 +3603,20 @@ class BeaconAccelHoming:
             else:
                 start_time, sample_interval = self._batch_timing(params, count)
                 end_time = start_time + (count - 1) * sample_interval
-            if experimental:
+            if current_age_check:
                 start_time, end_time = observed_start, observed_end
             # Driver receipt time can predate detector dispatch. Only this
             # opt-in path checks age at the actual current host observation.
             sensor_now = self.main_mcu.estimated_print_time(
-                self.reactor.monotonic() if experimental else now)
+                self.reactor.monotonic() if current_age_check else now)
             if not all(math.isfinite(value) for value in (start_time, end_time, sensor_now)):
                 self._fire(attempt, "invalid_data", mcu.MCU_trsync.REASON_HOST_REQUEST)
                 return
-            if experimental:
+            if current_age_check:
                 attempt.experimental_age_oldest = sensor_now - start_time
                 attempt.experimental_age_newest = sensor_now - end_time
             age_limit = (attempt.experimental["max_age_s"] if experimental else
+                         attempt.mapped_compare_max_age_s if comparison else
                          self.stream_timeout if self.backend is None else None)
             if ((age_limit is not None and sensor_now - start_time > age_limit)
                     or end_time - sensor_now > 0.005):
@@ -2544,6 +3650,19 @@ class BeaconAccelHoming:
         if clock_after(start_clock, attempt.deadline_clock):
             self._fire(attempt, "travel", mcu.MCU_trsync.REASON_HOST_REQUEST)
             return
+        if attempt.cruise_clock is not None and clock_after(start_clock, attempt.cruise_clock):
+            if attempt.cruise_limit_raw is not None:
+                attempt.limit_raw, attempt.cruise_limit_raw = attempt.cruise_limit_raw, None
+                attempt.cruise_active = True
+            # Count a batch peak only once it is CRUISE_PEAK_EXCLUSION older than
+            # the newest batch, so the build-up of a contact is never included.
+            queue = attempt.cruise_queue
+            cutoff = start_clock - self.cruise_exclusion
+            while queue and (len(queue) > CRUISE_PEAK_QUEUE or clock_after(cutoff, queue[0][0])):
+                peak = queue.popleft()[1]
+                if attempt.cruise_peak is None or peak > attempt.cruise_peak:
+                    attempt.cruise_peak = peak
+            attempt.cruise_measuring = True
         data = sample_slice(data, count)
         params = dict(params, data=data)
         raw = (data if isinstance(data, tuple) else memoryview(data).cast("h") if NATIVE_LE
@@ -2552,14 +3671,12 @@ class BeaconAccelHoming:
             self._fire(attempt, "invalid_data", mcu.MCU_trsync.REASON_HOST_REQUEST)
             return
         if self.backend is None and CLIPPED in raw:
-            original = source_params["data"]
-            original = (original if isinstance(original, tuple) else
-                        tuple(v for row in SAMPLE.iter_unpack(original) for v in row))
-            decoded = decode_native_values(original, *self._native_decode_context(source_params))
+            decoded = decode_native_values(flat_values(source_params["data"]),
+                                           *self._native_decode_context(source_params))
             raw = decoded[source_skip * 3:source_skip * 3 + count * 3]
             if source_skip:
                 params["_native_decode_previous"] = tuple(decoded[source_skip * 3 - 3:source_skip * 3])
-        if self.backend is not None or experimental:
+        if self.backend is not None or current_age_check:
             attempt.last_data = self.last_batch = now
         if trace is not None:
             trace["stage"] = "validated_detector_input"
@@ -2567,6 +3684,16 @@ class BeaconAccelHoming:
             if attempt.gap:
                 self._fire(attempt, "sample_gap", mcu.MCU_trsync.REASON_HOST_REQUEST)
                 return
+            if attempt.first_armed_sample is None:
+                attempt.first_armed_sample = (source_params["start_clock"], source_params["delta_clock"],
+                                              source_skip, source_count)
+            if attempt.notch is not None:
+                if not self._filter_packet_valid(attempt, source_params, source_count, source_skip):
+                    self._fire(attempt, "filter_rate", mcu.MCU_trsync.REASON_HOST_REQUEST)
+                    return
+                if attempt.filter_first_sample is None:
+                    attempt.filter_first_sample = (source_params["start_clock"], source_params["delta_clock"],
+                                                   source_skip, source_count)
             if experimental:
                 self._inspect_experimental(attempt, params, raw, count, source_params, source_skip)
             else:
@@ -2616,6 +3743,8 @@ class BeaconAccelHoming:
                     self._fire(attempt, "proof_overflow", mcu.MCU_trsync.REASON_HOST_REQUEST)
                     return
             attempt.last_end_clock = end_clock
+            if attempt.cruise_measuring:
+                attempt.cruise_queue.append((end_clock, level))
             if self.backend is not None and attempt.proof_noise is None:
                 attempt.proof_sample_time = self.clock_to_time(end_clock)
             attempt.last_samples = [raw[-3], raw[-2], raw[-1]]
@@ -2633,10 +3762,7 @@ class BeaconAccelHoming:
                         attempt.auto_direction = 1
                 elif abs(speed) >= AUTO_DIRECTION_SPEED:
                     attempt.auto_direction = -1 if speed > 0 else 1
-            original = params["data"]
-            original = (original if isinstance(original, tuple) else
-                        tuple(v for row in SAMPLE.iter_unpack(original) for v in row))
-            self._observe_response(attempt, params, original, count)
+            self._observe_response(attempt, params, flat_values(params["data"]), count)
             return
         self._onset(attempt, params, values, count, source_params, source_skip)
 
@@ -2713,10 +3839,7 @@ class BeaconAccelHoming:
         attempt.last_end_clock = params["start_clock"] + params["delta_clock"]
         attempt.proof_sample_time = start + (count - 1) * interval
         attempt.last_samples = [previous_x, previous_y, previous_z]
-        original = params["data"]
-        original = (original if isinstance(original, tuple) else
-                    tuple(v for row in SAMPLE.iter_unpack(original) for v in row))
-        self._observe_response(attempt, params, original, count)
+        self._observe_response(attempt, params, flat_values(params["data"]), count)
 
     def _inspect_vector(self, attempt, params, raw, count, source_params, source_skip):
         """First mapped-component crossing; explicit legacy modes use XYZ magnitude."""
@@ -2726,19 +3849,34 @@ class BeaconAccelHoming:
         limit2 = attempt.limit_raw * attempt.limit_raw
         peak = 0.0
         previous = tuple(attempt.last_samples)
+        mapped = attempt.axis_mapping is not None
+        before2 = (attempt.last_level2 if self._follows_last_batch(attempt, params["start_clock"])
+                   else None)
         for position in range(count):
             xyz = tuple(raw[3 * position:3 * position + 3])
-            if xyz != previous or attempt.vector_unchanged_since is None:
-                attempt.varied = attempt.varied or xyz != previous
+            changed = (xyz[attempt.index] != previous[attempt.index]
+                       if attempt.quality_axis is not None else xyz != previous)
+            if changed or attempt.vector_unchanged_since is None:
+                attempt.varied = attempt.varied or changed
                 interval = params["delta_clock"] / max(1, count - 1)
                 attempt.vector_unchanged_since = self.clock_to_time(
                     params["start_clock"] + int(round(position * interval)))
             previous = xyz
-            if attempt.axis_mapping is not None:
-                delta = xyz[attempt.index] - attempt.bases[attempt.index]
-                level2 = delta * delta
-            else:
-                level2 = sum((value - base) ** 2 for value, base in zip(xyz, attempt.bases))
+            try:
+                if mapped:
+                    value = xyz[attempt.index] - attempt.baseline
+                    if attempt.notch is not None:
+                        value = attempt.notch.process_axis(value, attempt.index)
+                    level2 = value * value
+                elif attempt.notch is None:
+                    # Preserve disabled legacy arithmetic at threshold edges.
+                    level2 = sum((value - base) ** 2 for value, base in zip(xyz, attempt.bases))
+                else:
+                    delta = attempt.notch.process(tuple(v - b for v, b in zip(xyz, attempt.bases)))
+                    level2 = sum(value * value for value in delta)
+            except ValueError:
+                self._fire(attempt, "invalid_data", mcu.MCU_trsync.REASON_HOST_REQUEST)
+                return
             if not math.isfinite(level2):
                 self._fire(attempt, "invalid_data", mcu.MCU_trsync.REASON_HOST_REQUEST)
                 return
@@ -2747,24 +3885,35 @@ class BeaconAccelHoming:
                 attempt.onset_sample = (source_params["start_clock"], source_params["delta_clock"],
                                         position + source_skip, sample_count(source_params["data"]))
                 attempt.onset_raw = math.sqrt(level2)
+                if self.trigger_interpolation and before2 is not None:
+                    attempt.onset_fraction = crossing_fraction(
+                        math.sqrt(before2), attempt.onset_raw, attempt.limit_raw)
                 interval = params["delta_clock"] / max(1, count - 1)
                 onset_clock = params["start_clock"] + int(round(position * interval))
                 attempt.impact_until = (onset_clock + self.impact_window) & 0xFFFFFFFF
                 self._fire(attempt, "impact", mcu.MCU_trsync.REASON_ENDSTOP_HIT)
                 if getattr(self, "troubleshoot", None) is not None:
                     self._troubleshoot_onset(attempt, params, source_params)
-                self._track_impact(attempt, params, raw, count)
+                if attempt.notch is not None:
+                    attempt.impact_peak = attempt.onset_raw
+                self._track_impact(attempt, params, raw, count, vector_start=position + 1)
                 return
             peak = max(peak, math.sqrt(level2))
-        attempt.noise_checked = max(attempt.noise_checked, peak)
-        attempt.noise_pos = max(attempt.noise_pos, peak)
+            before2 = level2
+        attempt.last_level2 = before2
+        # Noise peaks count one batch late, as on the scalar path, so the rise
+        # right before an impact is not noise. Calibration sizes the saved
+        # threshold from this reading.
+        pending = attempt.pending_noise[2]
+        attempt.noise_checked = max(attempt.noise_checked, pending)
+        attempt.noise_pos = max(attempt.noise_pos, pending)
+        attempt.pending_noise = (peak, 0.0, peak)
         attempt.last_end_clock = params["start_clock"] + params["delta_clock"]
+        if attempt.cruise_measuring:
+            attempt.cruise_queue.append((attempt.last_end_clock, peak))
         attempt.proof_sample_time = self.clock_to_time(attempt.last_end_clock)
         attempt.last_samples = list(previous)
-        original = params["data"]
-        original = (original if isinstance(original, tuple) else
-                    tuple(v for row in SAMPLE.iter_unpack(original) for v in row))
-        self._observe_response(attempt, params, original, count)
+        self._observe_response(attempt, params, flat_values(params["data"]), count)
 
     def _onset(self, attempt, params, values, count, source_params=None, source_skip=0):
         base, map_sign = attempt.baseline, attempt.map_sign
@@ -2776,6 +3925,11 @@ class BeaconAccelHoming:
             return
         start_clock = params["start_clock"]
         attempt.onset_batch = (start_clock, params["delta_clock"], position, count)
+        if self.trigger_interpolation:
+            before = (abs(values[position - 1] - base) if position else
+                      abs(attempt.last_samples[attempt.index] - base)
+                      if self._follows_last_batch(attempt, start_clock) else None)
+            attempt.onset_fraction = crossing_fraction(before, abs(value), attempt.limit_raw)
         # Constant-size sample identity only; conversion and capture inspection
         # remain after the trigger. Arm trimming must refer to the original
         # packet retained by _inspect's finally block, including its last row.
@@ -2789,14 +3943,13 @@ class BeaconAccelHoming:
             self._troubleshoot_onset(attempt, params, source)
         self._track_impact(attempt, params, None, count, values)
 
-    def _track_impact(self, attempt, params, data, count, values=None):
+    def _track_impact(self, attempt, params, data, count, values=None, vector_start=0):
         """Largest reading shortly after the onset, for status."""
         if attempt.impact_until is None or not clock_after(attempt.impact_until, params["start_clock"]):
             return
         original = params.get("data")
         if original is not None:
-            original = (original if isinstance(original, tuple) else
-                        tuple(v for row in SAMPLE.iter_unpack(sample_slice(original, count)) for v in row))
+            original = flat_values(sample_slice(original, count))
             self._observe_response(attempt, params, original, count)
             if self.backend is None and CLIPPED in original:
                 decoded = decode_native_values(original, *self._native_decode_context(params))
@@ -2807,21 +3960,34 @@ class BeaconAccelHoming:
         if attempt.vector_mode:
             raw = (data if isinstance(data, (tuple, list, memoryview)) else
                    [v for row in SAMPLE.iter_unpack(sample_slice(data, count)) for v in row])
-            if attempt.axis_mapping is not None:
+            if attempt.notch is not None:
+                if vector_start == 0 and not self._filter_packet_valid(attempt, params, count):
+                    attempt.filter_tail_error = "filter_rate"
+                    return
+                peak = attempt.impact_peak
+                for n in range(vector_start * 3, count * 3, 3):
+                    try:
+                        if attempt.axis_mapping is not None:
+                            level = abs(attempt.notch.process_axis(
+                                raw[n + attempt.index] - attempt.baseline, attempt.index))
+                        else:
+                            delta = attempt.notch.process(tuple(raw[n + a] - attempt.bases[a] for a in range(3)))
+                            level = math.sqrt(sum(value * value for value in delta))
+                    except ValueError:
+                        attempt.filter_tail_error = "invalid_data"
+                        return  # Tail diagnostics cannot undo an already dispatched stop.
+                    peak = max(peak, level)
+            elif attempt.axis_mapping is not None:
                 peak = max(abs(raw[n + attempt.index] - attempt.bases[attempt.index])
                            for n in range(0, count * 3, 3))
             else:
                 peak = max(math.sqrt(sum((raw[n + axis] - attempt.bases[axis]) ** 2
                                          for axis in range(3))) for n in range(0, count * 3, 3))
-            if peak > attempt.impact_peak:
-                attempt.impact_peak = peak
-                if attempt.record is not None:
-                    attempt.record["impact_peak_g"] = round(peak * attempt.count_g, 2)
-            return
-        if values is None:
-            values = axis_values(sample_slice(data, count), attempt.index)
-        top, bottom = max(values), min(values)
-        peak = max(top - attempt.baseline, attempt.baseline - bottom)
+        else:
+            if values is None:
+                values = axis_values(sample_slice(data, count), attempt.index)
+            top, bottom = max(values), min(values)
+            peak = max(top - attempt.baseline, attempt.baseline - bottom)
         if peak > attempt.impact_peak:
             attempt.impact_peak = peak
             if attempt.record is not None:
@@ -2846,6 +4012,30 @@ class BeaconAccelHoming:
         start = self.clock_to_time(start_clock)
         end = self.clock_to_time(start_clock + delta_clock)
         return start + (end - start) * position / max(count - 1, 1)
+
+    def onset_lead(self, attempt):
+        """Seconds before the onset sample at which the reading crossed the threshold.
+
+        The onset sample is the first one over the threshold, so the crossing
+        lies up to one sample period before it. The position of the home is
+        taken there; every record and capture keeps the sample itself.
+        """
+        fraction = getattr(attempt, "onset_fraction", 0.0)
+        if not fraction or getattr(attempt, "experimental", None) is not None:
+            return 0.0
+        start_clock, delta_clock, position, count = attempt.onset_batch
+        period = ((self.clock_to_time(start_clock + delta_clock) - self.clock_to_time(start_clock))
+                  / (count - 1) if count > 1 else attempt.sample_dt)
+        if not math.isfinite(period) or period <= 0.0:
+            return 0.0
+        return min(max(fraction, 0.0), 1.0) * period
+
+    def _follows_last_batch(self, attempt, start_clock):
+        """Whether this batch starts one sample after the newest quiet one ended."""
+        if attempt.last_end_clock is None or attempt.sample_dt <= 0.0:
+            return False
+        step = (start_clock - attempt.last_end_clock) & 0xFFFFFFFF
+        return 0 < step <= 1.5 * attempt.sample_dt * self.beacon_freq
 
     def _velocity(self, attempt):
         """Speed along the homing axis before the impact, integrated from the
@@ -2904,7 +4094,7 @@ class BeaconAccelHoming:
                 return True
         return False
 
-    def start_noise_measurement(self):
+    def start_noise_measurement(self, axis_mapping=None):
         """Own only a stationary sensor subscription; never enable or move motors."""
         context = self.noise_sensor_context()
         if (self.homing_active or self.attempt is not None or self.stream_on
@@ -2917,6 +4107,13 @@ class BeaconAccelHoming:
                    "helper_scale": dict(self.helper._scale) if self.backend is None else None,
                    "generation": self.operation_generation,
                    "windows_started": 0, "retries": 0}
+        if axis_mapping is not None:
+            mapped = validate_axis_mapping(axis_mapping)
+            native_axis, native_sign = context["capture_axes_map"][mapped["source_axis"]]
+            session["sample_map"] = ((native_axis, native_sign * mapped["sign"]),)
+            session["projection"] = {"sample_layout": "mapped_axis_v1",
+                                     "sample_columns": ["time_s", "mapped_axis_g"],
+                                     "impact_metric": "mapped_axis", "axis_mapping": mapped}
         self.noise_session = session
         with self.lock:
             # A prior home's peak tail must not be extended by stationary data.
@@ -3051,6 +4248,7 @@ class BeaconAccelHoming:
                     if len(samples) < BASELINE_MIN_SAMPLES:
                         raise self.printer.command_error("accel_homing: insufficient noise samples")
                     return {"samples": samples, "dropped": 0, "fault": None,
+                            **session.get("projection", {}),
                             "cutoff_time_s": window["cutoff"],
                             **window["signal_quality"].summary(),
                             "_noise_context": session["context"]}
@@ -3116,19 +4314,25 @@ class BeaconAccelHoming:
         if quality is not None:
             self._update_beta_quality_times(quality, start, interval, count, sensor_now)
         max_age = self._reference_max_age()
-        mapping = self.noise_session["context"]["capture_axes_map"]
-        count_g = self.noise_session["context"]["count_g"]
-        full_scale = self.noise_session["context"]["full_scale_g"]
-        raw = [axis_values(sample_slice(data, count), index) for index in range(3)]
-        decoded = (decode_native_values(tuple(value for row in zip(*raw) for value in row),
-                                       *self._native_decode_context(params))
-                   if self.backend is None else None)
+        mapping = session.get("sample_map", session["context"]["capture_axes_map"])
+        selected = session.get("projection", {}).get("axis_mapping")
+        count_g = session["context"]["count_g"]
+        full_scale = session["context"]["full_scale_g"]
+        sensor_axes = (selected["source_axis"],) if selected else range(3)
+        raw = [axis_values(data, index) for index, _ in mapping]
+        decoded = raw
+        if self.backend is None:
+            previous, clips = self._native_decode_context(params)
+            decoded = [decode_clips(channel, (previous[index],), native_clip_limits(clips))
+                       if CLIPPED in channel else channel
+                       for channel, (index, _) in zip(raw, mapping)]
         with self.lock:
             if self.noise_window is not window:
                 return
             if "signal_quality" not in window:
                 window["signal_quality"] = self._signal_quality(
-                    "beta_motion" if window["duration"] is None else "noise_window", count_g)
+                    "beta_motion" if window["duration"] is None else "noise_window", count_g,
+                    selected_axis=selected["source_axis"] if selected else None)
             for number in range(count):
                 when = start + number * interval
                 if when <= window["cutoff"]:
@@ -3163,29 +4367,30 @@ class BeaconAccelHoming:
                             "batch_sample_count": count}
                         self._sensor_fault("sample_gap")
                         return
-                original = tuple(axis[number] for axis in raw)
-                values = original if decoded is None else tuple(decoded[number * 3:number * 3 + 3])
-                if not all(math.isfinite(value) for value in values):
+                raw_components = tuple(channel[number] for channel in raw)
+                measured = tuple(channel[number] for channel in decoded)
+                if not all(math.isfinite(value) for value in measured):
                     if quality is not None:
-                        quality["clipped_axis_values"] += sum(value == CLIPPED for value in values) if self.backend is None else 0
+                        quality["clipped_axis_values"] += sum(value == CLIPPED for value in measured) if self.backend is None else 0
                         quality["saturation_axis_values"] += sum(
-                            abs(value * count_g) >= full_scale for value in values) if full_scale is not None else 0
+                            abs(value * count_g) >= full_scale for value in measured) if full_scale is not None else 0
                     self._sensor_fault("invalid_data")
                     return
                 if len(window["samples"]) >= self.capture_limit:
                     self._sensor_fault("proof_overflow")
                     return
-                window["signal_quality"].observe(original,
-                    (params["start_clock"], params["delta_clock"], number, count))
+                identity = (params["start_clock"], params["delta_clock"], number, count)
+                for sensor_axis, raw_value in zip(sensor_axes, raw_components):
+                    window["signal_quality"].observe_axis(sensor_axis, raw_value, identity)
                 if quality is not None:
-                    quality["clipped_axis_values"] += sum(value == CLIPPED for value in original) if self.backend is None else 0
+                    quality["clipped_axis_values"] += sum(value == CLIPPED for value in raw_components) if self.backend is None else 0
                     quality["saturation_axis_values"] += sum(
                         (self.backend is not None or value != CLIPPED)
-                        and abs(value * count_g) >= full_scale for value in original) if full_scale is not None else 0
-                xyz = tuple(values[index] * sign * count_g for index, sign in mapping)
-                if window["samples"] and xyz != window["samples"][0][1:]:
+                        and abs(value * count_g) >= full_scale for value in raw_components) if full_scale is not None else 0
+                components = tuple(value * sign * count_g for value, (_, sign) in zip(measured, mapping))
+                if window["samples"] and components != window["samples"][0][1:]:
                     window["changed"] = True
-                window["samples"].append((when,) + xyz)
+                window["samples"].append((when,) + components)
                 if quality is not None:
                     quality["sample_count"] += 1
                 window["last"], window["interval"] = when, interval
@@ -3236,13 +4441,14 @@ class BeaconAccelHoming:
         except Exception:
             return {"diagnostics_available": False}
 
-    def start_beta_motion_capture(self, check_running):
+    def start_beta_motion_capture(self, check_running, axis_mapping=None):
         """Acquire a fresh offset, then an independent validated moving trace."""
         check_running()
         if self.beta_motion_capture is not None or self.beta_capture is not None:
             raise self.printer.command_error("accel_homing: beta capture is already active")
         self.beta_last_diagnostics = {"phase": "beta_motion_start"}
-        context = self.start_noise_measurement()
+        context = (self.start_noise_measurement() if axis_mapping is None
+                   else self.start_noise_measurement(axis_mapping=axis_mapping))
         session = self.noise_session
         self.beta_last_diagnostics = {"phase": "beta_stationary_reference", "sensor_context": context}
         try:
@@ -3256,7 +4462,10 @@ class BeaconAccelHoming:
             reference_signal["signal_scope"] = "stationary_reference"
             if reference_signal.get("native_clip_decode"):
                 reference_signal["native_clip_decode"]["scope"] = "stationary_reference"
-            offset = tuple(math.fsum(row[index] for row in rows) / len(rows) for index in (1, 2, 3))
+            if axis_mapping is not None:
+                offset = math.fsum(row[1] for row in rows) / len(rows)
+            else:
+                offset = tuple(math.fsum(row[index] for row in rows) / len(rows) for index in (1, 2, 3))
             cutoff = self.main_mcu.estimated_print_time(self.reactor.monotonic())
             window = {"index": session["windows_started"] + 1, "cutoff": cutoff,
                       "duration": None, "samples": [], "last": None, "interval": None,
@@ -3307,7 +4516,7 @@ class BeaconAccelHoming:
             raise self.printer.command_error("accel_homing: beta moving capture stopped receiving fresh samples")
 
     def stop_beta_motion_capture(self, token, check_running):
-        """Close only this beta subscription; return every validated XYZ row."""
+        """Close this subscription and return its validated moving samples."""
         try:
             self._check_beta_motion_capture(token, check_running)
             window = token["window"]
@@ -3331,6 +4540,7 @@ class BeaconAccelHoming:
                 raise self.printer.command_error("accel_homing: beta moving capture is insufficient or frozen")
             baseline = token["baseline_samples"]
             return {"samples": rows, "baseline_g": token["baseline_g"], "dropped": 0,
+                    **token["session"].get("projection", {}),
                     **signal,
                     "reference_signal_quality": token["reference_signal_quality"],
                     "fault": None, "sensor_context": token["sensor_context"],
@@ -3358,6 +4568,12 @@ class BeaconAccelHoming:
     def start_capture(self, beta=False):
         """Capture one requested workflow in memory; no streaming or motion."""
         beta_context = None
+        projection = None
+        if getattr(self.workflows, "gentle_homing", False):
+            axis = getattr(self.workflows, "home_axis", None)
+            if axis not in AXES:
+                raise self.printer.command_error("accel_homing: gentle capture requires a selected homing axis")
+            projection = (self._detection_mapping(axis), self._capture_axes_mapping())
         if beta:
             if self._noise_shared_client() or self.beta_motion_capture is not None:
                 raise self.printer.command_error("accel_homing: beta home requires an exclusive sensor capture")
@@ -3370,6 +4586,7 @@ class BeaconAccelHoming:
             self.capture_decode_previous = tuple(self.native_decode_previous)
             self.capture_samples = self.capture_dropped = 0
             self.capture_baseline = None
+            self.capture_projection = projection
             self.capture_attempt = None
             self.capture_attempts = 0
             if beta:
@@ -3506,20 +4723,34 @@ class BeaconAccelHoming:
                 if state is not None:
                     state["fault"] = state["fault"] or "capture_overflow"
             else:
+                selected_index = None
+                if self.capture_projection is not None:
+                    selected, axes = self.capture_projection
+                    selected_index = axes[selected["source_axis"]][0]
+                retained = data if selected_index is None else tuple(axis_values(data, selected_index))
                 self.capture_batches.append((params["start_clock"], params["delta_clock"],
-                                             data, self.session_scale["scale"] / 1000.0))
+                                             retained, self.session_scale["scale"] / 1000.0))
                 context = None
                 if self.backend is None:
                     seed = tuple(params.get("_native_decode_previous", self.capture_decode_previous))
                     clips = params.get("_native_clip_values", getattr(self.helper, "_clip_values", None))
                     clips = native_clip_limits(clips) if clips is not None else None
-                    context = (seed, clips)
-                    raw = (data if isinstance(data, tuple) else
-                           tuple(v for row in SAMPLE.iter_unpack(data) for v in row))
-                    try:
-                        self.capture_decode_previous = tuple(decode_native_values(raw, seed, clips)[-3:])
-                    except ValueError:
-                        pass  # Validation retains the original fault; never invent decoder history.
+                    if selected_index is None:
+                        context = (seed, clips)
+                        raw = flat_values(data)
+                        try:
+                            self.capture_decode_previous = tuple(decode_native_values(raw, seed, clips)[-3:])
+                        except ValueError:
+                            pass  # Validation retains the original fault; never invent decoder history.
+                    else:
+                        context = (seed[selected_index], clips)
+                        if "_native_decode_previous" not in params:
+                            # Standalone replay lacks the decoder seed supplied by a live native packet.
+                            # A trailing run of markers keeps the last measured sign.
+                            last = next((v for v in reversed(retained) if v != CLIPPED), seed[selected_index])
+                            history = list(self.capture_decode_previous)
+                            history[selected_index] = last
+                            self.capture_decode_previous = tuple(history)
                 elif "_sample_start_time_s" in params:
                     context = (params["_sample_start_time_s"], params["_sample_end_time_s"])
                 self.capture_decode_contexts.append(context)
@@ -3554,6 +4785,17 @@ class BeaconAccelHoming:
                         raise
                     logging.exception("accel_homing: beta home stream cleanup failed")
 
+    def last_captured_sample_time(self, attempt):
+        """Latest retained print time for this disarmed seek, without decoding rows."""
+        with self.lock:
+            if (self.capture_attempt is not attempt or self.attempt is not None
+                    or not self.capture_batches or not self.stream_on):
+                return None
+            start, delta = self.capture_batches[-1][:2]
+            if self.backend is not None and self.capture_decode_contexts[-1] is not None:
+                return self.capture_decode_contexts[-1][1]
+        return self.clock_to_time(start + delta)
+
     def _stop_capture_data(self):
         """Convert captured batches to configured-sensor-stream g off the trigger path.
 
@@ -3564,11 +4806,18 @@ class BeaconAccelHoming:
             batches, self.capture_batches = self.capture_batches or [], None
             contexts, self.capture_decode_contexts = self.capture_decode_contexts or [], None
             dropped, baseline = self.capture_dropped, self.capture_baseline
+            projection, self.capture_projection = self.capture_projection, None
             attempt, self.capture_attempt = self.capture_attempt, None
             attempt_count, self.capture_attempts = self.capture_attempts, 0
             fault = self.sensor_fault
         mapping = (attempt.capture_axes_map if attempt is not None
                    and attempt.capture_axes_map is not None else self._capture_axes_mapping())
+        selected = projection[0] if projection is not None else None
+        selected_axis = None if selected is None else selected["source_axis"]
+        if selected is not None:
+            mapping = projection[1]
+            raw_index, stream_sign = mapping[selected_axis]
+            signed = stream_sign * selected["sign"]
         detector = None
         onset_sample = None if attempt is None else attempt.onset_sample
         valid_onset_sample = (isinstance(onset_sample, (tuple, list)) and len(onset_sample) == 4
@@ -3579,15 +4828,15 @@ class BeaconAccelHoming:
                               and onset_sample[3] >= 2
                               and 0 <= onset_sample[2] < onset_sample[3])
         if attempt is not None and attempt.bases is not None:
-            baseline = tuple(attempt.bases[index] * sign * attempt.count_g
-                             for index, sign in mapping)
+            baseline = (attempt.bases[raw_index] * signed * attempt.count_g if selected is not None else
+                        tuple(attempt.bases[index] * sign * attempt.count_g for index, sign in mapping))
             detector = {"axis": attempt.axis, "arm_time_s": attempt.arm_time,
                         "onset_time_s": None,  # Filled only from a retained row below.
                         "trigger_onset_time_s": (attempt.record.get("onset_time_s")
                                                  if isinstance(attempt.record, dict) else None),
                         "onset_sample_version": 1,
                         "onset_sample": onset_sample,
-                        "threshold_g": attempt.limit_raw * attempt.count_g,
+                        "threshold_g": attempt.configured_limit_raw * attempt.count_g,
                         "onset_g": (attempt.onset_raw * attempt.count_g
                                     if attempt.onset_batch is not None else None),
                         "impact_peak_g": (attempt.impact_peak * attempt.count_g
@@ -3599,6 +4848,7 @@ class BeaconAccelHoming:
                         "coordinate_frame": "configured_sensor_stream",
                         "axis_mapping": (None if attempt.axis_mapping is None else
                                          json.loads(json.dumps(attempt.axis_mapping))),
+                        "signal_filter": self._filter_metadata(attempt),
                         "homing_speed_mm_s": attempt.effective_speed,
                         "homing_accel_mm_s2": attempt.effective_accel,
                         "attempt_count": attempt_count}
@@ -3606,7 +4856,7 @@ class BeaconAccelHoming:
         quality = self._signal_quality("capture", batches[0][3] if batches else
                                        (self.session_scale or self.scale)["scale"] / 1000.0,
                                        contexts[0][1] if self.backend is None and contexts
-                                       and contexts[0] is not None else None, mapping)
+                                       and contexts[0] is not None else None, mapping, selected_axis)
         if detector is not None and attempt.experimental is not None:
             detector["experimental"] = self._experimental_status(attempt)
         prefix_quality = None
@@ -3617,13 +4867,25 @@ class BeaconAccelHoming:
             detector["experimental_envelope"] = dict(attempt.experimental_envelope)
             eligibility_sample = attempt.experimental_envelope["first_eligible_sample"]
             prefix_quality = self._signal_quality("armed_prefix_through_reference_decision",
-                                                  quality.count_g, quality.clips)
+                                                  quality.count_g, quality.clips, mapping, selected_axis)
         onset_matches, onset_index = 0, None
         evidence_matches, evidence_index = 0, None
         evidence_sample = (None if attempt is None or attempt.experimental is None
                            else attempt.experimental_evidence_sample)
+        filter_matches, filter_index = 0, None
+        first_filtered = None if attempt is None else attempt.filter_first_sample
+        armed_matches, armed_index = 0, None
+        first_armed = None if attempt is None else attempt.first_armed_sample
         for batch_index, (start_clock, delta_clock, data, count_g) in enumerate(batches):
-            count = sample_count(data)
+            count = len(data) if selected is not None else sample_count(data)
+            if first_armed is not None and (start_clock, delta_clock, count) == (
+                    first_armed[0], first_armed[1], first_armed[3]):
+                armed_matches += 1
+                armed_index = len(samples) + first_armed[2]
+            if first_filtered is not None and (start_clock, delta_clock, count) == (
+                    first_filtered[0], first_filtered[1], first_filtered[3]):
+                filter_matches += 1
+                filter_index = len(samples) + first_filtered[2]
             if valid_onset_sample and (start_clock, delta_clock, count) == (
                     onset_sample[0], onset_sample[1], onset_sample[3]):
                 onset_matches += 1
@@ -3636,29 +4898,42 @@ class BeaconAccelHoming:
                     eligibility_sample[0], eligibility_sample[1], eligibility_sample[3]):
                 eligibility_matches += 1
                 eligibility_index = len(samples) + eligibility_sample[2]
-            raw = (list(data) if isinstance(data, tuple)
-                   else [v for row in SAMPLE.iter_unpack(sample_slice(data, count)) for v in row])
             if self.backend is not None and batch_index < len(contexts) and contexts[batch_index] is not None:
                 start, end = contexts[batch_index]
             else:
                 start, end = self.clock_to_time(start_clock), self.clock_to_time(start_clock + delta_clock)
             dt = (end - start) / (count - 1)
             quality.count_g = count_g
+            raw = (data if isinstance(data, tuple)
+                   else [v for row in SAMPLE.iter_unpack(sample_slice(data, count)) for v in row])
             for number in range(count):
-                quality.observe(raw[number * 3:number * 3 + 3],
-                                (start_clock, delta_clock, number, count))
+                original = raw[number] if selected is not None else raw[number * 3:number * 3 + 3]
+                identity = (start_clock, delta_clock, number, count)
+                quality.observe(original, identity)
                 if prefix_quality is not None and not prefix_done:
-                    identity = (start_clock, delta_clock, number, count)
                     if identity == eligibility_sample:
                         prefix_started = True
                     if prefix_started:
                         prefix_quality.count_g = count_g
-                        prefix_quality.observe(raw[number * 3:number * 3 + 3], identity)
+                        prefix_quality.observe(original, identity)
                         prefix_first = len(samples) + number if prefix_first is None else prefix_first
                         prefix_last = len(samples) + number
                         prefix_count += 1
                     if valid_onset_sample and identity == tuple(onset_sample):
                         prefix_done = True
+            if selected is not None:
+                if self.backend is None:
+                    previous_value, limits = contexts[batch_index]
+                    if limits != quality.clips:
+                        raise self.printer.command_error("accel_homing: native capture decoder context changed")
+                for number, value in enumerate(raw):
+                    if self.backend is None:
+                        if value == CLIPPED:
+                            limits = native_clip_limits(limits)
+                            value = limits[0] if previous_value >= 0 else limits[1]
+                        previous_value = value
+                    samples.append((start + number * dt, value * signed * count_g))
+                continue
             if self.backend is None:
                 context = contexts[batch_index] if batch_index < len(contexts) else (previous, self.clip_values)
                 limits = None if context is None or context[1] is None else native_clip_limits(context[1])
@@ -3698,17 +4973,52 @@ class BeaconAccelHoming:
                     capture_evidence_time_s=samples[evidence_index][0] if evidence_matches == 1 else None)
         if baseline is None and samples:
             resting = samples[:min(50, len(samples))]
-            baseline = tuple(sum(row[i] for row in resting) / len(resting) for i in (1, 2, 3))
+            baseline = (sum(row[1] for row in resting) / len(resting) if selected is not None else
+                        tuple(sum(row[i] for row in resting) / len(resting) for i in (1, 2, 3)))
         signal = quality.summary()
         reference_signal = None if attempt is None else attempt.reference_signal_quality
         if reference_signal and reference_signal["amplitude_limited"]:
             signal.update(amplitude_limited=True, excess_amplitude_unknown=True)
         if detector is not None:
             detector.update(signal)
+        filtered = {}
+        auto_replay = None
+        if attempt is not None and attempt.vector_mode and attempt.reference_sampling is not None:
+            auto_replay = dict(attempt.reference_sampling,
+                first_sample_index=armed_index if armed_matches == 1 else None,
+                first_sample_matches=armed_matches, first_sample=first_armed,
+                first_sample_time_s=(samples[armed_index][0] if armed_matches == 1 else None),
+                eligibility_source=("native_sensor_clock" if self.backend is None else "full_precision_source_time"),
+                arm_clock=attempt.arm_clock if self.backend is None else None,
+                initial_state="zero_at_first_armed_sample", baseline_source="armed_detector_reference",
+                complete=bool(armed_matches == 1 and not dropped and not fault))
+        if attempt is not None and attempt.notch is not None:
+            metadata = self._filter_metadata(attempt)
+            metadata.update(first_sample=first_filtered, first_sample_matches=filter_matches,
+                            first_sample_index=filter_index if filter_matches == 1 else None)
+            filtered = {"signal_filter": metadata, "filtered_samples": [],
+                        "filtered_units": ("signed baseline-subtracted mapped-axis g" if selected is not None
+                                           else "signed baseline-subtracted configured-stream g")}
+            if filter_matches == 1 and baseline is not None:
+                try:
+                    filtered["filtered_samples"] = replay(samples, baseline, metadata, filter_index)
+                except ValueError as exc:
+                    fault = str(exc)
+            elif not fault:
+                fault = "notch capture lacks its exact initial sample"
+            if attempt.filter_tail_error:
+                fault = attempt.filter_tail_error
         return {"samples": samples, "dropped": dropped, "baseline_g": baseline, "fault": fault,
+                "sensor_context": (None if attempt is None else
+                                   json.loads(json.dumps(attempt.capture_sensor_context))),
                 "coordinate_frame": "configured_sensor_stream",
-                "axis_mapping": (None if attempt is None or attempt.axis_mapping is None else
+                "axis_mapping": (selected if selected is not None else
+                                 None if attempt is None or attempt.axis_mapping is None else
                                  json.loads(json.dumps(attempt.axis_mapping))),
+                **({"sample_layout": "mapped_axis_v1", "sample_columns": ["time_s", "mapped_axis_g"]}
+                   if selected is not None else {}),
+                "auto_notch_replay": auto_replay,
+                **filtered,
                 **signal, "reference_signal_quality": reference_signal,
                 "detector": detector,
                 # Used only for in-process provenance; workflows remove this
@@ -3823,16 +5133,29 @@ class BeaconAccelHoming:
             attempt.noise_checked = max(attempt.noise_checked, attempt.pending_noise[2])
         onset = attempt.onset_batch is not None
         recorded_onset = self.onset_time(attempt) if onset else None
+        # Both are main-MCU print times. An experiment's decision time is
+        # not an onset sample time, so it gets no stop-request latency.
+        request_after_onset = (None if not onset or attempt.reason != "impact"
+                               or attempt.experimental is not None or attempt.request_time is None
+                               else (attempt.request_time - recorded_onset) * 1000.0)
         velocity = self._velocity(attempt)
         result = {
             "axis": attempt.axis,
             "pass": attempt.pass_no,
             "result": attempt.reason or "no_trigger",
-            "threshold_g": round(attempt.limit_raw * to_g, 2),
+            "threshold_g": round(attempt.configured_limit_raw * to_g, 2),
+            "cruise_threshold_g": (round(attempt.limit_raw * to_g, 2) if attempt.cruise_active else
+                                   None if attempt.cruise_limit_raw is None else
+                                   round(attempt.cruise_limit_raw * to_g, 2)),
+            "cruise_threshold_active": attempt.cruise_active,
+            "cruise_peak_g": (round(attempt.cruise_peak * to_g, 2) if attempt.reason == "impact"
+                              and attempt.cruise_peak is not None and attempt.experimental is None
+                              else None),
             "impact_metric": self._impact_metric(attempt),
             "coordinate_frame": "configured_sensor_stream",
             "axis_mapping": (None if attempt.axis_mapping is None else
                              json.loads(json.dumps(attempt.axis_mapping))),
+            "signal_filter": self._filter_metadata(attempt),
             "physical_position_verified": False,
             "direction": 0,
             "polarity_policy": POLARITY_POLICY,
@@ -3849,11 +5172,22 @@ class BeaconAccelHoming:
             "arm_time_s": attempt.arm_time,
             "onset_time_s": recorded_onset,
             "onset_sample": attempt.onset_sample,
+            "trigger_lead_ms": round(self.onset_lead(attempt) * 1000.0, 4) if onset else None,
             "start_position_mm": attempt.start_position,
             "expected_travel_mm": attempt.expected_travel,
+            "axis_was_homed": self.start_homed,
+            "believed_distance_to_stop_mm": attempt.believed_distance,
             "backend": "beacon_raw" if self.backend is None else self.backend.kind,
             "trigger_after_arm_s": round(recorded_onset - attempt.arm_time, 4) if onset else None,
+            "stop_request_after_onset_ms": (round(request_after_onset, 3)
+                                            if request_after_onset is not None
+                                            and math.isfinite(request_after_onset) else None),
         }
+        if self.backend is not None:
+            result["fast_stop"] = self.backend.raw_stop.conclude(attempt, recorded_onset)
+        result["push_limit"] = self.push_limit.conclude(attempt)
+        result["mcu_trigger"] = self.mcu_trigger.conclude(attempt, recorded_onset)
+        result["result"] = attempt.reason or "no_trigger"   # an MCU stop may have rejected it
         if attempt.signal_quality is not None:
             result.update(attempt.signal_quality.summary())
         if attempt.experimental is not None:
@@ -3932,10 +5266,18 @@ class BeaconAccelHoming:
 
     def get_status(self, eventtime):
         return {
+            "signal_filter": {axis: self.filter_settings(axis) for axis in AXES},
             "threshold_g": dict(self.threshold_g),
             "impact_sign": dict(self.impact_sign),
             "homing_accel": self.homing_accel,
-            "back_off_dist": self.back_off_dist,
+            "back_off_dist": dict(self.back_off_dist),
+            "min_home_dist": dict(self.min_home_dist),
+            "confirm_dist": dict(self.confirm_dist),
+            "cruise_suspended": sorted(self.cruise_suspended),
+            "fast_stop": None if self.backend is None else self.backend.raw_stop.get_status(),
+            "stall_guard": self.stall_guard.get_status(),
+            "push_limit": self.push_limit.get_status(),
+            "mcu_trigger": self.mcu_trigger.get_status(),
             "homing": self.homing_active,
             "baseline": (None if self.baseline_status is None else
                          {key: dict(value) if isinstance(value, dict) else value
@@ -3950,10 +5292,62 @@ class BeaconAccelHoming:
             "workflows": self.workflows.get_status(eventtime),
         }
 
+    def _describe_confirmation(self, axis):
+        """Text for one axis of the ACCEL_HOMING_STATUS confirmation line."""
+        if not self.confirm_dist[axis]:
+            return "off"
+        rail = self.rails_by_axis.get(axis)
+        if rail is None or self.toolhead is None:
+            return "%.12g mm" % self.confirm_dist[axis]
+        try:
+            text = "%.12g mm" % round(self._confirm_distance(axis, rail), 3)
+            if rail.get_homing_info().retract_dist:
+                text += " unless Klipper's own second touch ran (homing_retract_dist)"
+        except Exception:
+            text = "%.12g mm" % self.confirm_dist[axis]
+        return text
+
+    def _describe_cruise_threshold(self, axis):
+        """Text for one axis of the ACCEL_HOMING_STATUS cruise threshold line."""
+        text = self.workflows.describe_cruise_threshold(axis)
+        if axis in self.cruise_suspended and not text.startswith("off"):
+            return "off until restart, it fired mid-travel (%s)" % text
+        return text
+
     def cmd_STATUS(self, gcmd):
         kind = "beacon_raw" if self.backend is None else self.backend.kind
         gcmd.respond_info("accel_homing: sensor %s, backend %s, X %.12g g, Y %.12g g"
                           % (self.sensor_name, kind, self.threshold_g["x"], self.threshold_g["y"]))
+        gcmd.respond_info("accel_homing: signal filters %s; notch preserves the active detector metric;"
+                          " mapped calibration uses its selected stream component" %
+                          json.dumps({axis: self.filter_settings(axis) for axis in AXES}, sort_keys=True))
+        gcmd.respond_info("accel_homing: back-off X %.12g mm, Y %.12g mm"
+                          " (final and cross-axis release; 0 disables)"
+                          % (self.back_off_dist["x"], self.back_off_dist["y"]))
+        gcmd.respond_info("accel_homing: confirmation touch " + ", ".join(
+            "%s %s" % (axis.upper(), self._describe_confirmation(axis)) for axis in sorted(AXES))
+            + " (a home counts once a touch from this far away stops at the same place again,"
+              " within %.12g mm; 0 disables)" % SECOND_TOUCH_TOLERANCE)
+        gcmd.respond_info("accel_homing: cruise threshold " + ", ".join(
+            "%s %s" % (axis.upper(), self._describe_cruise_threshold(axis)) for axis in sorted(AXES)))
+        if self.backend is not None:
+            gcmd.respond_info("accel_homing: fast stop " + ", ".join(
+                "%s %s" % (axis.upper(), self.backend.raw_stop.describe(axis)) for axis in sorted(AXES))
+                + " (the stop request is sent as raw sensor blocks arrive; the batch detector"
+                  " still decides the home)")
+        gcmd.respond_info("accel_homing: push limit " + ", ".join(
+            "%s %s" % (axis.upper(), self.push_limit.describe(axis)) for axis in sorted(AXES))
+            + " (max_push: the stepper MCU stops a home by itself after that much travel"
+              " without fresh accelerometer data; off keeps Klipper's own timeout)")
+        gcmd.respond_info("accel_homing: MCU trigger %s (mcu_trigger: patched accelerometer"
+                          " firmware stops the move itself)" % self.mcu_trigger.describe())
+        guard = self.stall_guard.get_status()
+        gcmd.respond_info("accel_homing: stall guard %s" % (
+            "off" if not guard["enabled"] else
+            "on (garbage collection is held from the resting reading until the move is disarmed%s;"
+            " threads switch every %.1f ms meanwhile)"
+            % ("" if guard["gc_interface"] else ", Python's automatic collection only",
+               guard["switch_interval_s"] * 1000.0)))
         gcmd.respond_info("accel_homing: baseline policy: legacy ordinary homing requires quiet XYZ;"
                           " mapped-axis calibration and saved models require a post-settle"
                           " %.2f ms / %d sample reference without a quiet-range limit;"
@@ -4018,6 +5412,10 @@ class BeaconAccelHoming:
             self.impact_sign[axis] = sign
         gcmd.respond_info("beacon_accel_homing %s: threshold %.12g g, impact_sign %d (until restart)"
                           % (axis.upper(), self.threshold_g[axis], self.impact_sign[axis]))
+        if threshold is not None and self.toolhead is not None:
+            msg = threshold_ramp_warning(axis, threshold, self._ramp_accel())
+            if msg:
+                gcmd.respond_info(msg)
 
 
 def load_config(config):
