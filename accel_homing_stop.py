@@ -11,6 +11,7 @@ request, and switch themselves off when they disagree with that detector.
 import gc
 import logging
 import sys
+import threading
 
 GRAVITY = 9806.65
 SWITCH_INTERVAL = 0.0005    # s; CPython's default 5 ms can hold the serial reader back that long
@@ -20,6 +21,13 @@ ARM_MARGIN = 0.001          # s after arm before a raw sample may request a stop
 CONFIRM_TIMEOUT = 0.100     # s the validated detector gets to reach a raw stop
 LATE_TOLERANCE = 0.010      # s a raw decision may come after the validated onset
 SHADOW, LIVE = "shadow", "live"
+SET_TIMEOUT_CMD = "trsync_set_timeout oid=%c clock=%u"
+NO_EXTENSION = 1 << 62      # ticks no MCU clock reaches; see PushLimit.start
+FIRST_LEASE_GRACE = 0.020   # s added to the first lease, for the first armed batch to arrive
+LEASE_HEADROOM = 1.25       # the measured delivery need times this, plus LEASE_TRANSIT, must fit a lease
+LEASE_TRANSIT = 0.002       # s allowed for a renewal to reach the stepper MCU
+LEASE_STEP = 0.001          # s a renewal must move the stop time later to be worth sending
+MIN_PUSH, MAX_PUSH = 0.2, 20.0   # mm accepted for max_push
 
 
 def gc_interface(reactor):
@@ -295,7 +303,14 @@ class RawStop:
     def _on_block(self, params):
         """Serial reader thread: the armed detector's comparison, one block early."""
         attempt = self.owner.attempt
-        if attempt is None or attempt.done:
+        if attempt is None:
+            if self.owner.push_limit.probe is not None:
+                # Resting reading with max_push: measure how late raw blocks arrive.
+                rows = self.tap.decode(params)
+                if rows:
+                    self.owner.push_limit.note_delivery("raw", rows[-1][0])
+            return
+        if attempt.done:
             return
         state = getattr(attempt, "raw_stop", None)
         if state is None or state.decided:
@@ -314,17 +329,30 @@ class RawStop:
                 if row[0] >= first and value * value >= limit2:
                     break
             else:
-                return
+                return self._quiet(attempt, state, rows)
         else:
             for row in rows:
                 if row[0] >= first and abs(row[column] / GRAVITY / count_g - base) > limit:
                     break
             else:
-                return
+                return self._quiet(attempt, state, rows)
         state.sample_time, state.host_time = row[0], params.get("#receive_time")
         state.decided = True
         if state.mode == LIVE:
             state.requested = self.owner.request_stop_early(attempt)
+
+    def _quiet(self, attempt, state, rows):
+        # A live raw path has checked this block: it may keep a push limit alive.
+        if state.mode == LIVE and rows[-1][0] >= state.first_time:
+            self.owner.push_limit.renew(attempt, rows[-1][0], validated=False)
+
+    def live_for(self, attempt):
+        """Whether the raw path will send the stop of this move (reactor thread)."""
+        return self._unsupported(attempt) is None and self.mode.get(attempt.axis) == LIVE
+
+    def checking_for(self, attempt):
+        """Whether this move is one the raw path only compares itself on."""
+        return self._unsupported(attempt) is None and self.mode.get(attempt.axis) != LIVE
 
     def await_validation(self, attempt):
         """Reactor thread: let the validated detector reach a live raw stop."""
@@ -393,3 +421,282 @@ class RawStop:
                 "mode": {axis: self.mode.get(axis, SHADOW) for axis in ("x", "y")
                          if self.off is None and axis not in self.stopped},
                 "stopped": dict(self.stopped), "homes": dict(self.homes)}
+
+
+class _FirstLease:
+    """Stands in for a trsync's own timeout command while its dispatch starts."""
+
+    def __init__(self, command, start, clock):
+        self.command, self.start, self.clock, self.sent = command, start, clock, 0
+
+    def send(self, data=(), minclock=0, reqclock=0):
+        # Requested for the start of the move, like trsync_start, so that it
+        # is on the wire as early as that command whatever Klipper asked for.
+        self.sent += 1
+        self.command.send([data[0], self.clock], reqclock=self.start)
+
+
+class _Lease:
+    """Stop timer of one armed move, renewed while fresh quiet data keeps arriving."""
+
+    def __init__(self, limit_mm, duration, targets, expiry):
+        self.limit_mm, self.duration, self.targets = limit_mm, duration, targets
+        self.expiry = expiry        # print time the stepper MCUs stop at unless renewed
+        self.validated = None       # newest sample time the validated detector found quiet
+        self.lock = threading.Lock()
+        self.renewals = 0
+        self.headroom = None        # s the lease still had when it was renewed, smallest seen
+        self.ended = False          # a renewal came after the stop time: the MCU has stopped
+        self.lapsed = False         # the MCU reported that it stopped the move on this timeout
+        self.measured = None        # delivery measured during this move's resting reading
+        self.speed = None           # mm/s this lease was sized for
+
+
+class PushLimit:
+    """Bounds how far the steppers can be driven without fresh accelerometer data.
+
+    Klipper stops a homing move on the stepper MCU when the trsync timeout
+    expires. Stock code keeps extending that timeout while the host answers,
+    by 250 ms with all steppers on one MCU, and it knows nothing about the
+    accelerometer. With max_push the plugin takes over that timeout for its
+    homes: each batch the detector found quiet moves it to that batch's time
+    plus max_push / speed. When the sensor, the link, Python or the detector
+    falls behind, the stepper MCU stops the move by itself and the home fails
+    instead of pushing into the stop.
+
+    A renewal that reaches the MCU after its own time is harmless only while
+    every renewal is later than the one before: the earlier timeout has then
+    already stopped the move and the firmware ignores the command. A timeout
+    that arrives late and is earlier than the one in force shuts the MCU
+    down instead. The first lease is therefore sent in place of Klipper's own
+    timeout, with the lead time of its trsync_start command, and the host's C
+    helper is kept from extending the timeout afterwards.
+    """
+
+    def __init__(self, owner, limits):
+        self.owner = owner
+        self.limits = dict(limits)      # axis -> mm, 0 is off
+        self.commands = {}              # mcu -> renewal command on the plugin's stop queue
+        self.ffi_lib = None
+        self.probe = None
+        self.measured = None            # delivery measured for the last checked move
+        self.homes = {"bounded": 0, "lapsed": 0}
+
+    def enabled(self, axis):
+        return bool(self.limits.get(axis))
+
+    def connect(self, endstops, queue_for):
+        """Reactor thread at connect. Returns a reason if the firmware interface is missing."""
+        if not any(self.limits.values()):
+            return None
+        try:
+            import chelper
+            self.ffi_lib = chelper.get_ffi()[1]
+            setup = self.ffi_lib.trdispatch_mcu_setup
+        except Exception:
+            return "this Klipper version has no trdispatch_mcu_setup"
+        if not callable(setup):
+            return "this Klipper version has no trdispatch_mcu_setup"
+        for axis, endstop in endstops.items():
+            if not self.enabled(axis):
+                continue
+            trsyncs = getattr(getattr(endstop, "_dispatch", None), "_trsyncs", None)
+            if not trsyncs:
+                return "the %s homing dispatch has no trsync list" % axis.upper()
+            for trsync in trsyncs:
+                mcu = trsync.get_mcu()
+                if (getattr(trsync, "_trdispatch_mcu", None) is None
+                        or not hasattr(trsync, "_trsync_set_timeout_cmd")):
+                    return "the %s trsync has no dispatch handle or timeout command" % axis.upper()
+                try:
+                    if mcu not in self.commands:
+                        self.commands[mcu] = mcu.lookup_command(SET_TIMEOUT_CMD, cq=queue_for(mcu))
+                except Exception as exc:
+                    return "the stepper MCU has no trsync_set_timeout command (%s)" % exc
+        return None
+
+    # Delivery measured during the resting reading
+    def begin_reference(self, axis):
+        self.probe = {} if self.enabled(axis) else None
+
+    def note_delivery(self, path, sample_time):
+        """Any thread: data up to sample_time has just become usable on this path."""
+        probe = self.probe
+        if probe is None:
+            return
+        try:
+            now = self.owner.main_mcu.estimated_print_time(self.owner.reactor.monotonic())
+        except Exception:
+            return
+        previous, worst, count = probe.get(path, (None, 0.0, 0))
+        if previous is not None and sample_time > previous:
+            # A renewal sent now replaces a lease that is based on `previous`.
+            worst, count = max(worst, now - previous), count + 1
+        probe[path] = (sample_time, worst, count)
+
+    def required(self, path):
+        entry = (self.probe or {}).get(path)
+        if entry is None or entry[2] < 3:
+            return None
+        return entry[1] * LEASE_HEADROOM + LEASE_TRANSIT
+
+    def check(self, axis, speed, path, checking=False, longest=0.05):
+        """Reactor thread before arming: (lease seconds, error text, notice text).
+
+        `checking` is set while the fast stop of this axis still compares
+        itself with the batch detector. Only the batch path can keep the
+        limit alive for that home, so the limit is widened to what that path
+        needs, never beyond `longest` seconds, and the home says so.
+        """
+        limit = self.limits.get(axis)
+        if not limit:
+            return None, None, None
+        duration = limit / speed
+        required = self.required(path)
+        self.measured = {"path": path, "required_ms": None if required is None
+                         else round(required * 1000.0, 3),
+                         "batches": {name: entry[2] for name, entry in (self.probe or {}).items()},
+                         "worst_ms": {name: round(entry[1] * 1000.0, 3)
+                                      for name, entry in (self.probe or {}).items()}}
+        self.probe = None
+        if required is None:
+            return None, ("%s max_push: delivery of accelerometer data could not be measured during"
+                          " the resting reading" % axis.upper()), None
+        if duration >= required:
+            return duration, None, None
+        if checking and required <= longest:
+            return required, None, (
+                "accel_homing: %s push limit is %.2f mm for this home instead of %.12g mm. The fast"
+                " stop is still being checked against the batch detector after the restart, and"
+                " on the batch path data needs %.1f ms to arrive"
+                % (axis.upper(), required * speed, limit, required * 1000.0))
+        return None, (
+            "%s max_push %.3g mm allows %.1f ms without fresh data at %.6g mm/s, but data"
+            " needed %.1f ms to arrive during the resting reading. Raise %s_max_push to at"
+            " least %.2f mm or lower the homing speed"
+            % (axis.upper(), limit, duration * 1000.0, speed, required * 1000.0, axis,
+               required * speed + 0.005)), None
+
+    def start(self, endstop, attempt, print_time):
+        """Reactor thread: starts the dispatch of this move and returns its completion.
+
+        With a lease, Klipper's own timeout of 25 or 250 ms is never sent:
+        the first lease goes out in its place.
+        """
+        dispatch = endstop._dispatch
+        duration = getattr(attempt, "lease_duration", None)
+        attempt.lease = None
+        if duration is None:
+            return dispatch.start(print_time)
+        expiry = print_time + duration + FIRST_LEASE_GRACE
+        stand_ins = []
+        for trsync in dispatch._trsyncs:
+            mcu = trsync.get_mcu()
+            stand_ins.append((trsync, _FirstLease(
+                trsync._trsync_set_timeout_cmd, mcu.print_time_to_clock(print_time),
+                mcu.print_time_to_clock(expiry))))
+        if any(not callable(getattr(stand_in.command, "send", None)) for _, stand_in in stand_ins):
+            raise self._unusable("its trsync has no timeout command")
+        try:
+            for trsync, stand_in in stand_ins:
+                trsync._trsync_set_timeout_cmd = stand_in
+            completion = dispatch.start(print_time)
+        finally:
+            for trsync, stand_in in stand_ins:
+                trsync._trsync_set_timeout_cmd = stand_in.command
+        if any(stand_in.sent != 1 for _, stand_in in stand_ins):
+            # The timeout in force is not the first lease. A renewal could then
+            # be earlier than it, so no renewal may ever be sent for this move.
+            dispatch.stop()
+            raise self._unusable("its homing start did not set the stepper timeout once per MCU")
+        targets = []
+        for trsync, stand_in in stand_ins:
+            mcu = trsync.get_mcu()
+            # Klipper's C helper extends the timeout from the MCU's status
+            # reports once it would move by min_extend_ticks. Told that the
+            # timeout is at clock 0 and never to add anything, it would have to
+            # see an MCU clock of NO_EXTENSION ticks to send one. That holds
+            # for its comparison before and after Klipper's fix of 2026-11
+            # (the older one is unsigned, so no expire clock in the future and
+            # no large min_extend_ticks alone keeps it quiet).
+            self.ffi_lib.trdispatch_mcu_setup(trsync._trdispatch_mcu, stand_in.start, 0, 0,
+                                              NO_EXTENSION)
+            targets.append((self.commands[mcu], trsync.get_oid(), mcu))
+        attempt.lease = _Lease(self.limits[attempt.axis], duration, targets, expiry)
+        attempt.lease.measured = self.measured
+        attempt.lease.speed = attempt.effective_speed
+        return completion
+
+    def _unusable(self, reason):
+        self.owner._end_session()
+        return self.owner.printer.command_error(
+            "accel_homing: max_push cannot be used with this Klipper version: %s. No motion"
+            " requested. Remove max_push (and x_max_push, y_max_push) to home without that"
+            " limit" % reason)
+
+    def renew(self, attempt, sample_time, validated=True):
+        """Any thread: the detector found the data up to sample_time quiet."""
+        lease = getattr(attempt, "lease", None)
+        if lease is None or attempt.done:
+            return
+        if validated:
+            if lease.validated is None or sample_time > lease.validated:
+                lease.validated = sample_time
+        else:
+            # Raw blocks may run ahead of the validated detector by no more
+            # than the stream timeout, the plugin's own limit for silence.
+            checked = attempt.arm_time if lease.validated is None else lease.validated
+            sample_time = min(sample_time, checked + self.owner.stream_timeout)
+        expiry = sample_time + lease.duration
+        with lease.lock:
+            if lease.ended or expiry < lease.expiry + LEASE_STEP:
+                return
+            try:
+                now = self.owner.main_mcu.estimated_print_time(self.owner.reactor.monotonic())
+                left = lease.expiry - now
+            except Exception:
+                left = None
+            if left is not None:
+                if lease.headroom is None or left < lease.headroom:
+                    lease.headroom = left
+                if left <= 0.0:
+                    # The stepper MCU has stopped the move; it would ignore this.
+                    lease.ended = True
+                    return
+            lease.expiry = expiry
+            for command, oid, mcu in lease.targets:
+                command.send([oid, mcu.print_time_to_clock(expiry)])
+            lease.renewals += 1
+
+    def conclude(self, attempt):
+        """Record fields of a bounded move, at disarm."""
+        lease = getattr(attempt, "lease", None)
+        if lease is None:
+            return None
+        return {"configured_mm": lease.limit_mm,
+                "limit_mm": round(lease.duration * lease.speed, 3) if lease.speed else lease.limit_mm,
+                "lease_ms": round(lease.duration * 1000.0, 3),
+                "renewals": lease.renewals, "lapsed": False,
+                "min_headroom_ms": (None if lease.headroom is None
+                                    else round(lease.headroom * 1000.0, 3)),
+                "delivery": lease.measured}
+
+    def finished(self, attempt, lapsed):
+        """Once the stepper MCU has reported why the move ended."""
+        lease = getattr(attempt, "lease", None)
+        if lease is None:
+            return
+        lease.lapsed = lapsed
+        self.homes["lapsed" if lapsed else "bounded"] += 1
+        if lapsed and isinstance(getattr(attempt, "record", None), dict):
+            attempt.record["result"] = "push_limit"
+            if isinstance(attempt.record.get("push_limit"), dict):
+                attempt.record["push_limit"]["lapsed"] = True
+
+    def describe(self, axis):
+        limit = self.limits.get(axis)
+        return "off" if not limit else "%.12g mm" % limit
+
+    def get_status(self):
+        return {"max_push": dict(self.limits), "homes": dict(self.homes),
+                "last_delivery": self.measured}

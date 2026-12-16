@@ -111,6 +111,7 @@ FAILURES = {
     "no_motion": "toolhead motion was not verified before the startup deadline",
     "proof_overflow": "native startup motion-proof history exceeded its bounded capacity",
     "raw_stop_unconfirmed": "the batch detector found no impact where the fast stop requested one",
+    "push_limit": "the stepper MCU stopped the move because no fresh accelerometer data reached it in time",
 }
 
 
@@ -350,7 +351,7 @@ def describe(r):
                    " (range reached; true peak may be higher)" if r.get("amplitude_limited") else "")
     post = r.get("post_trigger_mm")
     request = r.get("stop_request_after_onset_ms")
-    return ("%s pass %d: %s, onset %s g, peak %s g%s, noise +%.1f/-%.1f g, travel %s mm%s%s%s%s%s%s%s"
+    return ("%s pass %d: %s, onset %s g, peak %s g%s, noise +%.1f/-%.1f g, travel %s mm%s%s%s%s%s%s%s%s"
             % (r["axis"].upper(), r["pass"], r["result"], r["onset_g"], r["impact_peak_g"],
                uncertainty,
                r["noise_pos_g"], r["noise_neg_g"], r.get("travel_mm"),
@@ -359,6 +360,8 @@ def describe(r):
                "" if post is None else ", post-trigger %.3f mm" % post,
                "" if request is None else ", stop request %.1f ms after onset" % request,
                ", fast stop" if (r.get("fast_stop") or {}).get("requested") else "",
+               "" if (r.get("push_limit") or {}).get("min_headroom_ms") is None else
+               ", push limit headroom %.1f ms" % r["push_limit"]["min_headroom_ms"],
                ", origin kept" if r.get("kept_origin") else "",
                ", stop confirmed by a second touch" if r.get("stop_confirmed") else ""))
 
@@ -536,6 +539,8 @@ class Attempt:
         self.stop_sent = False      # the stop command of this move has left the host
         self.raw_stop = None        # accel_homing_stop state when the fast stop may act
         self.raw_stop_skipped = None
+        self.lease = None           # accel_homing_stop stop timer when max_push bounds this move
+        self.lease_duration = self.lease_clock = None
         self.sample_dt = 0.0
         self.first_clock = self.last_end_clock = None
         self.auto_direction = 0     # impact direction found from the travel
@@ -596,7 +601,9 @@ class BeaconAccelEndstop:
 
     def home_start(self, print_time, sample_time, sample_count, rest_time, triggered=True):
         attempt = self._owner.prepare(self, print_time)
-        completion = self._dispatch.start(print_time)
+        push_limit = getattr(self._owner, "push_limit", None)
+        completion = (self._dispatch.start(print_time) if push_limit is None
+                      else push_limit.start(self, attempt, print_time))
         self._owner.arm(attempt)
         return completion
 
@@ -688,6 +695,15 @@ class BeaconAccelHoming:
         shared_confirm = config.getfloat("confirm_dist", 10.0, minval=0.0)
         self.confirm_dist = {a: config.getfloat("%s_confirm_dist" % a, shared_confirm,
                                                 minval=0.0) for a in AXES}
+        # Largest commanded travel in mm without fresh accelerometer data; 0 is off.
+        shared_push = config.getfloat("max_push", 0.0, minval=0.0)
+        self.max_push = {a: config.getfloat("%s_max_push" % a, shared_push, minval=0.0)
+                         for a in AXES}
+        for name, value in [("max_push", shared_push)] + [
+                (a + "_max_push", v) for a, v in self.max_push.items()]:
+            if not math.isfinite(value) or (value and not _stop.MIN_PUSH <= value <= _stop.MAX_PUSH):
+                raise config.error("accel_homing: %s must be 0 (off) or between %.12g and %.12g mm"
+                                   % (name, _stop.MIN_PUSH, _stop.MAX_PUSH))
         self.baseline_batches = config.getint("baseline_batches", 25, minval=10, maxval=200)
         self.baseline_time = config.getfloat("baseline_time", 0.1, minval=0.05, maxval=1.0)
         self.baseline_noise_floor = config.getfloat("baseline_noise_floor", 0.7,
@@ -743,6 +759,8 @@ class BeaconAccelHoming:
         self.sensor_fault_lock = threading.Lock()
         self.endstops = {}
         self.trigger_cmds = {}
+        self.trigger_queues = {}
+        self.push_limit = _stop.PushLimit(self, self.max_push)
         self.beacon = self.helper = self.toolhead = self.main_mcu = None
         self.impact_window = self.cruise_exclusion = 0
         self.beacon_freq = 1.0
@@ -860,6 +878,11 @@ class BeaconAccelHoming:
             validate_threshold(value, axis + "_threshold", self.printer.config_error, full_scale)
         for endstop in self.endstops.values():
             endstop.setup_trigger(self._trigger_command)
+        missing = self.push_limit.connect(self.endstops, self._stop_queue)
+        if missing:
+            raise self.printer.config_error(
+                "accel_homing: max_push cannot be used here: %s. Remove max_push (and"
+                " x_max_push, y_max_push) to home without that limit" % missing)
         if self.homing_accel and not any(hasattr(self.toolhead, n) for n in (
                 "set_max_velocities", "set_accel", "_calc_junction_deviation")):
             raise self.printer.config_error(
@@ -1501,10 +1524,15 @@ class BeaconAccelHoming:
     def _trigger_command(self, stepper_mcu):
         command = self.trigger_cmds.get(stepper_mcu)
         if command is None:
-            queue = stepper_mcu.alloc_command_queue()
+            queue = self.trigger_queues[stepper_mcu] = stepper_mcu.alloc_command_queue()
             command = stepper_mcu.lookup_command(TRIGGER_CMD, cq=queue)
             self.trigger_cmds[stepper_mcu] = command
         return command
+
+    def _stop_queue(self, stepper_mcu):
+        """The dedicated queue the stop command of this MCU is sent on."""
+        self._trigger_command(stepper_mcu)
+        return self.trigger_queues[stepper_mcu]
 
     def _attach_beacon(self):
         error = self.printer.config_error
@@ -1982,6 +2010,7 @@ class BeaconAccelHoming:
             experiment = getattr(self.workflows, "_experimental_home", None)
             if experiment is None or not experiment(axis):
                 self.stall_guard.enter()
+            self.push_limit.begin_reference(axis)
             started = self.reactor.monotonic()
             cutoff = self.main_mcu.estimated_print_time(started)
             count_g = self.session_scale["scale"] / 1000.0
@@ -2314,6 +2343,7 @@ class BeaconAccelHoming:
                 if reference_error is not None:
                     return reference_error
                 reference.last_receipt_time = now
+        self.push_limit.note_delivery("batch", start + (count - 1) * interval)
         return None
 
     def _handle_move_end(self, hmove):
@@ -2564,6 +2594,17 @@ class BeaconAccelHoming:
                       else self.workflows.cruise_threshold(axis))
             if cruise and cruise < threshold:
                 attempt.cruise_limit_raw = cruise / count_g
+        if self.push_limit.enabled(axis):
+            raw = None if self.backend is None else self.backend.raw_stop
+            path = "raw" if raw is not None and raw.live_for(attempt) else "batch"
+            attempt.lease_duration, problem, notice = self.push_limit.check(
+                axis, speed, path, checking=raw is not None and raw.checking_for(attempt),
+                longest=self.stream_timeout)
+            if problem is not None:
+                self._end_session()
+                raise self.printer.command_error("accel_homing: %s" % problem)
+            if notice is not None:
+                self._notice(notice)
         return attempt
 
     def arm(self, attempt):
@@ -2614,7 +2655,18 @@ class BeaconAccelHoming:
                 pass_no=None if attempt is None else attempt.pass_no,
                 arm_print_time_s=None if attempt is None else attempt.arm_time,
                 result_code=result, host_monotonic_s=self._troubleshoot_now())
-        if result >= mcu.MCU_trsync.REASON_COMMS_TIMEOUT:
+        timed_out = result >= mcu.MCU_trsync.REASON_COMMS_TIMEOUT
+        lease = getattr(attempt, "lease", None)
+        if lease is not None:
+            self.push_limit.finished(attempt, timed_out)
+            if timed_out:
+                raise self.printer.command_error(
+                    "accel_homing: %s on %s, homing stopped. It had no renewal for %.1f ms"
+                    " (push limit %.12g mm at %.12g mm/s): the data arrived late or the host"
+                    " paused. See ACCEL_HOMING_STATUS"
+                    % (FAILURES["push_limit"], endstop.axis.upper(), lease.duration * 1000.0,
+                       lease.duration * attempt.effective_speed, attempt.effective_speed))
+        if timed_out:
             raise self.printer.command_error("Communication timeout during homing")
         if attempt is not None and attempt.reason in FAILURES:
             detail = ("; " + describe_motion_proof(self._motion_proof_status(attempt))
@@ -3219,6 +3271,13 @@ class BeaconAccelHoming:
                 self._inspect_batch(params)
             else:
                 self._inspect_batch(params, trace)
+            attempt = self.attempt
+            if (attempt is not None and attempt.lease is not None and not attempt.done
+                    and attempt.last_end_clock is not None
+                    and attempt.last_end_clock != attempt.lease_clock):
+                # The detector found this batch quiet: the steppers may run on.
+                attempt.lease_clock = attempt.last_end_clock
+                self.push_limit.renew(attempt, self.clock_to_time(attempt.last_end_clock))
         finally:
             # Optional raw references are retained only after detector/trigger
             # processing.  Conversion for charts is deferred to stop_capture.
@@ -4971,6 +5030,7 @@ class BeaconAccelHoming:
         }
         if self.backend is not None:
             result["fast_stop"] = self.backend.raw_stop.conclude(attempt, recorded_onset)
+        result["push_limit"] = self.push_limit.conclude(attempt)
         if attempt.signal_quality is not None:
             result.update(attempt.signal_quality.summary())
         if attempt.experimental is not None:
@@ -5059,6 +5119,7 @@ class BeaconAccelHoming:
             "cruise_suspended": sorted(self.cruise_suspended),
             "fast_stop": None if self.backend is None else self.backend.raw_stop.get_status(),
             "stall_guard": self.stall_guard.get_status(),
+            "push_limit": self.push_limit.get_status(),
             "homing": self.homing_active,
             "baseline": (None if self.baseline_status is None else
                          {key: dict(value) if isinstance(value, dict) else value
@@ -5116,6 +5177,10 @@ class BeaconAccelHoming:
                 "%s %s" % (axis.upper(), self.backend.raw_stop.describe(axis)) for axis in sorted(AXES))
                 + " (the stop request is sent as raw sensor blocks arrive; the batch detector"
                   " still decides the home)")
+        gcmd.respond_info("accel_homing: push limit " + ", ".join(
+            "%s %s" % (axis.upper(), self.push_limit.describe(axis)) for axis in sorted(AXES))
+            + " (max_push: the stepper MCU stops a home by itself after that much travel"
+              " without fresh accelerometer data; off keeps Klipper's own timeout)")
         guard = self.stall_guard.get_status()
         gcmd.respond_info("accel_homing: stall guard %s" % (
             "off" if not guard["enabled"] else

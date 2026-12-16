@@ -396,7 +396,9 @@ Checks:
 - An occasional home with a much larger push than the others, or an
   occasional `no fresh accelerometer data` while the sensor is fine, points
   to a pause of the host itself. Keep the
-  [stall guard](configuration.md#stall-guard) on.
+  [stall guard](configuration.md#stall-guard) on. A
+  [push limit](configuration.md#push-limit) makes the stepper MCU stop such a
+  home instead of pushing through the pause.
 - On Kalico, check the X/Y TMC `home_current`. Installers before this version
   commented it out, so the motors home at `run_current` and push harder into
   the stop. Reinstalling prints a note for each such line; uncomment it by
@@ -442,6 +444,50 @@ the normal detector did not find an impact in the data that followed within
 100 ms. The home is rejected, Klipper switches the motors off, and the fast
 stop stays off for that axis until restart. Home again; report it as above if
 it repeats.
+
+### Push limit stopped or refused the home
+
+Only with [`max_push`](configuration.md#push-limit).
+
+**What you see:** homing stops with `the stepper MCU stopped the move because
+no fresh accelerometer data reached it in time`.
+
+Quiet data did not reach the stepper MCU for longer than `max_push` allows at
+this speed, so it stopped the motor by itself. The toolhead may or may not
+have reached the stop; no position is set. The data arrived late or the host
+paused. The `push_limit` entry of that home in `ACCEL_HOMING_STATUS` has the
+smallest headroom, negative when a renewal came too late, and the delivery
+time measured before the move.
+
+- Once, on a busy host: home again.
+- Repeatedly: raise `max_push`, keep the
+  [stall guard](configuration.md#stall-guard) and the
+  [fast stop](configuration.md#fast-stop) on, and look for what loads the
+  host or the link during homing.
+
+**What you see:** `<AXIS> max_push ... allows ... ms without fresh data at
+... mm/s, but data needed ... ms to arrive during the resting reading`, before
+any motion.
+
+The limit is shorter than the sensor data needs to arrive on this printer.
+Use the value the message names, or lower the homing speed. `delivery of
+accelerometer data could not be measured` means fewer than four batches
+arrived during the resting reading; home again.
+
+**What you see:** `<AXIS> push limit is ... mm for this home instead of ...
+mm`.
+
+Not an error. On the first home of an axis after a restart the fast stop is
+only being checked, so only the slower timer path can keep the limit alive.
+That home ran with the wider limit named in the message; later homes use
+`max_push`.
+
+**What you see:** `max_push cannot be used here` at start, or `max_push
+cannot be used with this Klipper version` when homing starts.
+
+The Klipper or Kalico version lacks the interface the limit needs, or starts
+a homing move in a way the plugin does not know. Nothing moved. Remove
+`max_push`, `x_max_push` and `y_max_push`, and report the version.
 
 ### Automatic mapping interruption
 

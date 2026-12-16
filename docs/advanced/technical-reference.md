@@ -230,6 +230,56 @@ that holds the interpreter lock, or pauses outside Python (the operating
 system, the link). ACCEL_HOMING_EXPERIMENT homes are left to that command's
 `GC_GUARD`, which uses the same two reactor interfaces.
 
+## Push limit
+
+A homing move ends on the stepper MCU when its trsync triggers. Klipper arms
+it with `trsync_start ... expire_reason=COMMS_TIMEOUT` and a stop time,
+`trsync_set_timeout`, 250 ms after the start (25 ms with more than one MCU).
+The host's C helper moves that time on from the MCU's `trsync_state` reports
+for as long as the serial link answers.
+
+With `max_push` the plugin owns that stop time for its homes:
+
+- `home_start` puts a stand-in in place of the trsync's timeout command while
+  `TriggerDispatch.start` runs. Klipper's own timeout is not sent; the first
+  lease, start + `max_push` / speed + 20 ms, goes out instead on the same
+  queue, requested for the start clock like `trsync_start`. If the start did
+  not send exactly one timeout per trsync, the dispatch is stopped and the
+  home fails before any motion.
+- `trdispatch_mcu_setup` then tells the C helper that the timeout is at clock
+  0, adds 0 ticks and needs 2^62 ticks to extend. Both forms of its comparison
+  (unsigned before Klipper's fix of 2026-11, plain after) then never send.
+- After each batch that left the move armed, `_inspect_data` sends
+  `trsync_set_timeout` for the time of the batch's last sample plus the lease,
+  on the dedicated stop queue of every stepper MCU, in that MCU's clock. With
+  a live fast stop the raw block handler does the same from the serial
+  thread, no further ahead of the batch detector than `stream_timeout`.
+
+The firmware replaces a pending timeout with whatever arrives, and shuts down
+with `Timer too close` if the new time is already past. Once the trsync has
+triggered it ignores the command. A renewal is therefore sent only when it is
+at least 1 ms later than the last one, and not at all once the host's clock
+estimate says the last one has run out: a late renewal then finds a trsync
+that has already stopped the move.
+
+The room a lease needs is measured during the resting reading, per path:
+the longest time from the last sample of one batch to the arrival of the
+next, over at least three batches. That time times 1.25 plus 2 ms has to fit
+`max_push` / speed, or `prepare` refuses the move. A home whose fast stop is
+still in shadow mode is renewed by the batch path only; its lease is widened
+to that path's need, at most `stream_timeout`, with a console line.
+
+A lease that runs out makes the MCU report `REASON_COMMS_TIMEOUT`. `finish`
+turns that into the push-limit error, and the record gets `result:
+push_limit`. Every bounded home records `push_limit` with the configured and
+applied limit, the lease in ms, the number of renewals, the smallest headroom
+and the measured delivery. Each stepper MCU enforces its own copy of the
+lease; the helper still passes a trigger of one on to the others.
+
+The limit is about fresh data. A home that starts pressed against the stop,
+or a threshold the contact does not reach, keeps receiving quiet data and is
+left to the checks that already cover those cases.
+
 ## Calibration qualification and saving
 
 Current simple calibration uses the selected sensor's explicit map, or learns

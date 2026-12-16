@@ -354,7 +354,8 @@ The plugin detects contact on the host, so the motor keeps pushing into the
 stop until the sensor data has arrived, the host has reacted and the stepper
 MCU has stopped. `post_trigger_mm` of every home shows that push; see
 [lost steps](troubleshooting.md#the-axis-loses-position-or-skips-steps-after-homing).
-The options in this section shorten it. None of them changes where a home is.
+The options in this section shorten or limit it. None of them changes where a
+home is.
 
 ### Fast stop
 
@@ -403,6 +404,47 @@ during that time. Both are put back afterwards, also when the home fails.
 
 `ACCEL_HOMING_STATUS` shows `stall guard on` or `off`. ACCEL_HOMING_EXPERIMENT
 keeps its own `GC_GUARD` choice for its homes.
+
+### Push limit
+
+Off by default. Klipper stops a homing move on the stepper MCU when the host
+has not answered for 250 ms, or 25 ms with steppers on more than one MCU. That
+check knows nothing about the accelerometer. If its data stops or falls
+behind, the motor pushes until the plugin's own check notices, and that check
+runs on the same host as everything else.
+
+With `max_push` the stepper MCU stops the move by itself unless quiet
+accelerometer data keeps arriving. Every batch the detector found quiet moves
+the stop time to that batch's time plus `max_push` divided by the homing
+speed. When the sensor, the link, the host or the detector falls behind by
+more than that, the move stops there, the home fails and no position is set.
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `max_push` | `0` (off) | Travel in mm the steppers may be driven without fresh accelerometer data. `0.2` to `20`. |
+| `x_max_push`, `y_max_push` | `max_push` | The same for one axis. |
+
+During the resting reading before each move the plugin measures how long data
+takes to arrive. If the limit leaves too little room for that, it
+[refuses the home before any motion](troubleshooting.md#push-limit-stopped-or-refused-the-home)
+and names the smallest value that fits. Start with `2` at 100 mm/s. The status
+line of each home shows `push limit headroom`: the least time the limit had
+left when it was renewed. Lower the value while a few milliseconds remain.
+
+- Data arrives sooner with the [fast stop](#fast-stop), so a smaller value
+  fits. On the first home of an axis after a restart the fast stop is only
+  being checked. The plugin then widens the limit for that home to what the
+  timer path needs, and says so.
+- The first stop time of a move is 20 ms later than the rule above, to let
+  the first batches after the start arrive.
+- It limits the time without fresh data. It does not find a contact the
+  detector misses: a threshold that is too high still pushes for the whole
+  travel of the move.
+- It needs the trsync dispatch helper of Klipper and Kalico. A version
+  without it is reported at start; remove the option there.
+
+`ACCEL_HOMING_STATUS` shows `push limit X ..., Y ...`. Only simulated so far:
+try it supervised, like any change to homing.
 
 ## Experimental notch filter (dev)
 
