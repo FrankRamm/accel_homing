@@ -287,6 +287,38 @@ The limit is about fresh data. A home that starts pressed against the stop,
 or a threshold the contact does not reach, keeps receiving quiet data and is
 left to the checks that already cover those cases.
 
+## MCU trigger
+
+The [firmware patch](../../firmware/adxl345-accel-homing.patch) adds to the
+ADXL345 driver a range check on one chip axis and two commands:
+`adxl345_home oid trsync_oid axis low high trigger_reason clock` arms it
+(axis 0 to 2) or disarms it (any other axis), and `adxl345_query_home`
+returns `adxl345_home_state` with `armed`, `fired`, the clock and the value
+of the sample that fired. Each valid sample the driver reads from the chip's
+buffer after `clock` is compared; one outside `low`..`high` calls
+`trsync_do_trigger` once. Starting or stopping measurements disarms it. Its
+state is kept apart from the driver's flag byte, which a timer also writes.
+
+On the host, `mcu_trigger` creates the homing dispatch of each plugin endstop
+on the accelerometer's MCU, so that its first trsync is there and the stepper
+MCUs get theirs through `add_stepper`. `home_start` arms the range after the
+dispatch has started: with `k` the driver's signed scale of that column in
+detector units per chip count, the bounds are `(baseline - limit) / k` and
+`(baseline + limit) / k`, the lower one rounded down and the upper one up,
+for the configured limit. The clock is the arm time plus 2 ms, when the
+chip's buffer only holds samples taken after arm.
+
+`home_wait` reads the state once the dispatch has ended. If the MCU fired and
+the batch detector has not finished, it waits for it for at most 100 ms, then
+fails the move with `mcu_stop_unconfirmed`. At disarm the fire time is
+compared with the onset sample: more than 0.5 ms before it turns the impact
+into `mcu_stop_early`. Both switch the feature off until restart. The record
+gets `mcu_trigger` with `armed`, `fired`, `value`, `after_onset_ms`, `first`
+(`mcu` or `host`, by the host's own request time) and `agreed`.
+
+The host's stop request still goes to every trsync of the dispatch, the one
+on the accelerometer's MCU included, and the push limit leases all of them.
+
 ## Trigger position between samples
 
 `_onset` and `_inspect_vector` find the first sample whose reading is over

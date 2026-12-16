@@ -20,6 +20,7 @@ Start with the guide, in order. The advanced and development pages are for speci
 - [Per-home diagnostic capture](advanced/diagnostic-capture.md): record evidence for intermittent detection, delayed stopping or a changed return.
 - [Homing comparison experiment](advanced/experiment.md): compare normal and shorter batch-delivery intervals.
 - [Beta moving-noise calibration](advanced/beta.md): a separate supervised experiment that proposes a threshold from moving noise.
+- [MCU trigger](advanced/mcu-trigger.md): let patched ADXL345 firmware stop the homing move itself (experimental).
 - [Technical reference](advanced/technical-reference.md): detector, preparation and transport policies behind the options.
 
 ## Development

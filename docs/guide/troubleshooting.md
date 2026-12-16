@@ -470,6 +470,35 @@ the normal detector did not find an impact in the data that followed within
 stop stays off for that axis until restart. Home again; report it as above if
 it repeats.
 
+### MCU trigger
+
+Only with [`mcu_trigger`](../advanced/mcu-trigger.md).
+
+**What you see:** Klipper does not start: `mcu_trigger needs accelerometer MCU
+firmware with the accel_homing patch`.
+
+The MCU the ADXL345 is wired to runs firmware without the patch, or was not
+flashed after building. Build and flash it as described there, or remove
+`mcu_trigger`.
+
+**What you see:** homing stops with `the batch detector found no impact where
+the accelerometer MCU stopped the move` or `the accelerometer MCU stopped the
+move before the sample the batch detector triggered on`, and `MCU trigger
+switched off until Klipper restarts` on the console.
+
+The MCU stopped the move and the normal detector did not confirm it. That
+home is rejected and nothing is homed. Homing continues through the host
+until Klipper restarts. Home again, and please report it with the board, the
+sensor and the Klipper or Kalico version.
+
+**What you see:** `Communication timeout during homing`, new since
+`mcu_trigger` was set.
+
+With the accelerometer on another MCU than the steppers, the two must hear
+from each other within 25 ms during a home. Look at the link of the
+accelerometer's MCU (cable, CAN bus load), or set
+[`max_push`](configuration.md#push-limit), which takes that timeout over.
+
 ### Push limit stopped or refused the home
 
 Only with [`max_push`](configuration.md#push-limit).

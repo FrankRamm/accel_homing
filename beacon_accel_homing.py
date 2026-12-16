@@ -116,6 +116,8 @@ FAILURES = {
     "proof_overflow": "native startup motion-proof history exceeded its bounded capacity",
     "raw_stop_unconfirmed": "the batch detector found no impact where the fast stop requested one",
     "push_limit": "the stepper MCU stopped the move because no fresh accelerometer data reached it in time",
+    "mcu_stop_unconfirmed": "the batch detector found no impact where the accelerometer MCU stopped the move",
+    "mcu_stop_early": "the accelerometer MCU stopped the move before the sample the batch detector triggered on",
 }
 
 
@@ -382,7 +384,7 @@ def describe(r):
                    " (range reached; true peak may be higher)" if r.get("amplitude_limited") else "")
     post = r.get("post_trigger_mm")
     request = r.get("stop_request_after_onset_ms")
-    return ("%s pass %d: %s, onset %s g, peak %s g%s, noise +%.1f/-%.1f g, travel %s mm%s%s%s%s%s%s%s%s%s"
+    return ("%s pass %d: %s, onset %s g, peak %s g%s, noise +%.1f/-%.1f g, travel %s mm%s%s%s%s%s%s%s%s%s%s"
             % (r["axis"].upper(), r["pass"], r["result"], r["onset_g"], r["impact_peak_g"],
                uncertainty,
                r["noise_pos_g"], r["noise_neg_g"], r.get("travel_mm"),
@@ -391,6 +393,7 @@ def describe(r):
                "" if post is None else ", post-trigger %.3f mm" % post,
                "" if request is None else ", stop request %.1f ms after onset" % request,
                ", fast stop" if (r.get("fast_stop") or {}).get("requested") else "",
+               ", MCU stop" if (r.get("mcu_trigger") or {}).get("first") == "mcu" else "",
                "" if (r.get("push_limit") or {}).get("min_headroom_ms") is None else
                ", push limit headroom %.1f ms" % r["push_limit"]["min_headroom_ms"],
                "" if not (r.get("lost_steps") or {}).get("periods") else
@@ -572,6 +575,8 @@ class Attempt:
         self.stop_sent = False      # the stop command of this move has left the host
         self.raw_stop = None        # accel_homing_stop state when the fast stop may act
         self.raw_stop_skipped = None
+        self.mcu_trigger = None     # accel_homing_stop state when the accelerometer MCU may stop it
+        self.mcu_trigger_skipped = None
         self.lease = None           # accel_homing_stop stop timer when max_push bounds this move
         self.lease_duration = self.lease_clock = None
         self.sample_dt = 0.0
@@ -616,7 +621,11 @@ class BeaconAccelEndstop:
         # The trigger sync lives on the stepper MCU, taken from the first stepper.
         if self._dispatch is None:
             self._mcu = stepper.get_mcu()
-            self._dispatch = mcu.TriggerDispatch(self._mcu)
+            # With mcu_trigger it lives on the accelerometer's MCU, which then
+            # triggers it itself; the stepper MCUs get their own trsync below.
+            trigger = getattr(self._owner, "mcu_trigger", None)
+            self._dispatch = mcu.TriggerDispatch(
+                self._mcu if trigger is None else trigger.dispatch_mcu(self._mcu))
         self._dispatch.add_stepper(stepper)
 
     def get_steppers(self):
@@ -640,6 +649,9 @@ class BeaconAccelEndstop:
         completion = (self._dispatch.start(print_time) if push_limit is None
                       else push_limit.start(self, attempt, print_time))
         self._owner.arm(attempt)
+        trigger = getattr(self._owner, "mcu_trigger", None)
+        if trigger is not None:
+            trigger.arm(self, attempt, mcu.MCU_trsync.REASON_ENDSTOP_HIT)
         return completion
 
     def home_wait(self, home_end_time):
@@ -734,6 +746,9 @@ class BeaconAccelHoming:
         # between two samples, instead of at the first sample over it.
         self.trigger_interpolation = (config.get("trigger_interpolation", None) is None
                                       or config.getboolean("trigger_interpolation"))
+        # Let patched accelerometer firmware stop the move itself; off unless set.
+        self.mcu_trigger_enabled = (config.get("mcu_trigger", None) is not None
+                                    and config.getboolean("mcu_trigger"))
         # Largest commanded travel in mm without fresh accelerometer data; 0 is off.
         shared_push = config.getfloat("max_push", 0.0, minval=0.0)
         self.max_push = {a: config.getfloat("%s_max_push" % a, shared_push, minval=0.0)
@@ -775,6 +790,12 @@ class BeaconAccelHoming:
         # Driver runtime maps cannot distinguish an explicit identity from defaults.
         self.sensor_config = config.getsection(self.sensor_name)
         self.backend = None if self.is_beacon else ConfiguredAccelBackend(self, config, self.sensor)
+        self.mcu_trigger = _stop.McuTrigger(self, self.mcu_trigger_enabled)
+        problem = ("mcu_trigger needs a configured accelerometer, not Beacon" if self.is_beacon
+                   and self.mcu_trigger_enabled else
+                   self.mcu_trigger.setup(self.sensor, self.sensor_name))
+        if problem:
+            raise config.error("accel_homing: %s. Remove mcu_trigger" % problem)
         frequency = config.getfloat("notch_frequency", 0.0)
         q = config.getfloat("notch_q", 10.0)
         try:
@@ -917,6 +938,11 @@ class BeaconAccelHoming:
             validate_threshold(value, axis + "_threshold", self.printer.config_error, full_scale)
         for endstop in self.endstops.values():
             endstop.setup_trigger(self._trigger_command)
+        missing = self.mcu_trigger.connect(self._stop_queue)
+        if missing:
+            raise self.printer.config_error(
+                "accel_homing: mcu_trigger needs accelerometer MCU firmware with the accel_homing"
+                " patch (%s). See docs/advanced/mcu-trigger.md, or remove mcu_trigger" % missing)
         missing = self.push_limit.connect(self.endstops, self._stop_queue)
         if missing:
             raise self.printer.config_error(
@@ -2752,6 +2778,7 @@ class BeaconAccelHoming:
                 except Exception:
                     logging.exception("accel_homing: could not timestamp the final armed batch")
             self._record(attempt)
+            self.mcu_trigger.release(attempt)
             self.pending_move = attempt
             if attempt.onset_batch is not None:
                 self.tail = attempt
@@ -3105,9 +3132,10 @@ class BeaconAccelHoming:
         attempt = self.attempt
         if attempt is not None and self.backend is not None:
             self.backend.raw_stop.await_validation(attempt)
+            self.mcu_trigger.await_validation(attempt)
 
-    def fail_unconfirmed_stop(self, attempt):
-        self._fire(attempt, "raw_stop_unconfirmed", mcu.MCU_trsync.REASON_HOST_REQUEST)
+    def fail_unconfirmed_stop(self, attempt, reason="raw_stop_unconfirmed"):
+        self._fire(attempt, reason, mcu.MCU_trsync.REASON_HOST_REQUEST)
 
     def _troubleshoot_now(self):
         try:
@@ -5176,6 +5204,8 @@ class BeaconAccelHoming:
         if self.backend is not None:
             result["fast_stop"] = self.backend.raw_stop.conclude(attempt, recorded_onset)
         result["push_limit"] = self.push_limit.conclude(attempt)
+        result["mcu_trigger"] = self.mcu_trigger.conclude(attempt, recorded_onset)
+        result["result"] = attempt.reason or "no_trigger"   # an MCU stop may have rejected it
         if attempt.signal_quality is not None:
             result.update(attempt.signal_quality.summary())
         if attempt.experimental is not None:
@@ -5265,6 +5295,7 @@ class BeaconAccelHoming:
             "fast_stop": None if self.backend is None else self.backend.raw_stop.get_status(),
             "stall_guard": self.stall_guard.get_status(),
             "push_limit": self.push_limit.get_status(),
+            "mcu_trigger": self.mcu_trigger.get_status(),
             "homing": self.homing_active,
             "baseline": (None if self.baseline_status is None else
                          {key: dict(value) if isinstance(value, dict) else value
@@ -5326,6 +5357,8 @@ class BeaconAccelHoming:
             "%s %s" % (axis.upper(), self.push_limit.describe(axis)) for axis in sorted(AXES))
             + " (max_push: the stepper MCU stops a home by itself after that much travel"
               " without fresh accelerometer data; off keeps Klipper's own timeout)")
+        gcmd.respond_info("accel_homing: MCU trigger %s (mcu_trigger: patched accelerometer"
+                          " firmware stops the move itself)" % self.mcu_trigger.describe())
         guard = self.stall_guard.get_status()
         gcmd.respond_info("accel_homing: stall guard %s" % (
             "off" if not guard["enabled"] else

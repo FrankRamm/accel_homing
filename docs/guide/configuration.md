@@ -446,6 +446,17 @@ left when it was renewed. Lower the value while a few milliseconds remain.
 `ACCEL_HOMING_STATUS` shows `push limit X ..., Y ...`. Only simulated so far:
 try it supervised, like any change to homing.
 
+### MCU trigger
+
+Off by default, experimental, ADXL345 only. With firmware you patch and flash
+yourself, the accelerometer's own MCU stops the homing move, without the host
+in between. The normal detector still sets the position. See
+[MCU trigger](../advanced/mcu-trigger.md) before setting it.
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `mcu_trigger` | `False` | Let patched ADXL345 firmware stop the move itself. Klipper does not start with it on unpatched firmware. |
+
 ## Trigger position between samples (dev)
 
 The detector stops the move at the first sample over the threshold. The

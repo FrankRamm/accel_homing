@@ -1,0 +1,119 @@
+--- a/src/sensor_adxl345.c
++++ b/src/sensor_adxl345.c
+@@ -12,6 +12,7 @@
+ #include "sched.h" // DECL_TASK
+ #include "sensor_bulk.h" // sensor_bulk_report
+ #include "spicmds.h" // spidev_transfer
++#include "trsync.h" // trsync_do_trigger
+
+ struct adxl345 {
+     struct timer timer;
+@@ -19,12 +20,22 @@
+     struct spidev_s *spi;
+     uint8_t flags;
+     struct sensor_bulk sb;
++    // accel_homing: trigger a trsync when one axis leaves a range
++    struct trsync *home_ts;
++    uint32_t home_clock;
++    int16_t home_low, home_high, home_value;
++    uint8_t home_flags, home_axis, home_reason;
+ };
+
+ enum {
+     AX_PENDING = 1<<0,
+ };
+
++// home_flags is only used from task context (flags is also set from a timer)
++enum {
++    AH_ARMED = 1<<0, AH_AWAIT = 1<<1, AH_FIRED = 1<<2,
++};
++
+ static struct task_wake adxl345_wake;
+
+ // Event handler that wakes adxl345_task() periodically
+@@ -67,6 +78,30 @@
+
+ #define BYTES_PER_SAMPLE 5
+
++// accel_homing: check one valid sample against the armed range
++static void
++adxl_check_home(struct adxl345 *ax, uint8_t *msg)
++{
++    uint8_t flags = ax->home_flags;
++    if (!(flags & AH_ARMED))
++        return;
++    uint32_t time = timer_read_time();
++    if (flags & AH_AWAIT) {
++        if (timer_is_before(time, ax->home_clock))
++            return;
++        flags &= ~AH_AWAIT;
++    }
++    uint8_t *d = &msg[1 + 2 * ax->home_axis];
++    int16_t value = (int16_t)(d[0] | ((uint16_t)d[1] << 8));
++    if (value < ax->home_low || value > ax->home_high) {
++        trsync_do_trigger(ax->home_ts, ax->home_reason);
++        flags = AH_FIRED;
++        ax->home_clock = time;
++        ax->home_value = value;
++    }
++    ax->home_flags = flags;
++}
++
+ // Query accelerometer data
+ static void
+ adxl_query(struct adxl345 *ax, uint8_t oid)
+@@ -91,6 +126,7 @@
+         d[2] = msg[5]; // z low bits
+         d[3] = (msg[2] & 0x1f) | (msg[6] << 5); // x high bits and z high bits
+         d[4] = (msg[4] & 0x1f) | ((msg[6] << 2) & 0x60); // y high and z high
++        adxl_check_home(ax, msg);
+     }
+     ax->sb.data_count += BYTES_PER_SAMPLE;
+     if (ax->sb.data_count + BYTES_PER_SAMPLE > ARRAY_SIZE(ax->sb.data))
+@@ -108,6 +144,38 @@
+     }
+ }
+
++// accel_homing: arm (axis 0-2) or disarm (any other axis) the range check
++void
++command_adxl345_home(uint32_t *args)
++{
++    struct adxl345 *ax = oid_lookup(args[0], command_config_adxl345);
++    ax->home_flags &= AH_FIRED;
++    if (args[2] > 2)
++        return;
++    ax->home_ts = trsync_oid_lookup(args[1]);
++    ax->home_axis = args[2];
++    ax->home_low = args[3];
++    ax->home_high = args[4];
++    ax->home_reason = args[5];
++    ax->home_clock = args[6];
++    ax->home_value = 0;
++    ax->home_flags = AH_ARMED | AH_AWAIT;
++}
++DECL_COMMAND(command_adxl345_home,
++             "adxl345_home oid=%c trsync_oid=%c axis=%c low=%hi high=%hi"
++             " trigger_reason=%c clock=%u");
++
++void
++command_adxl345_query_home(uint32_t *args)
++{
++    struct adxl345 *ax = oid_lookup(args[0], command_config_adxl345);
++    uint8_t flags = ax->home_flags;
++    sendf("adxl345_home_state oid=%c armed=%c fired=%c clock=%u value=%hi"
++          , args[0], !!(flags & AH_ARMED), !!(flags & AH_FIRED)
++          , ax->home_clock, ax->home_value);
++}
++DECL_COMMAND(command_adxl345_query_home, "adxl345_query_home oid=%c");
++
+ void
+ command_query_adxl345(uint32_t *args)
+ {
+@@ -115,6 +183,7 @@
+
+     sched_del_timer(&ax->timer);
+     ax->flags = 0;
++    ax->home_flags &= AH_FIRED;
+     if (!args[1])
+         // End measurements
+         return;

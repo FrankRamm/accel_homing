@@ -29,7 +29,7 @@ modules' test cases. These POSIX shell commands also work in WSL:
 PYTHONPATH=tests python3 -B -m unittest -v \
   test_backends test_motion_policy test_sample_age70 test_sample_age_removal \
   test_warmup_timing test_trigger test_fast_stop test_stall_guard test_push_limit \
-  test_trigger_interpolation test_lost_steps
+  test_trigger_interpolation test_lost_steps test_mcu_trigger
 
 # Workflow return, cancellation and Beta capture/current contracts.
 PYTHONPATH=tests python3 -B -m unittest -v \

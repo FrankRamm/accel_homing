@@ -53,6 +53,8 @@ This plugin deliberately drives printer axes into their mechanical stops.
   / `auto` (notch filter), `stop` (how soon the stop request leaves the host),
   `charts`, `troubleshoot`, `experiment`, `updater` (Moonraker updates).
 - `install.sh`, `installer.py`, `bootstrap.*`, `uninstall*` — installation.
+- `firmware/` — optional MCU firmware patch for `mcu_trigger`. The installer
+  does not touch it; users apply and flash it themselves.
 - `tests/harness.py` — shared fake printer and sensor fixtures; reuse them
   in new tests.
 - `docs/guide/` user guides, `docs/advanced/` advanced features,

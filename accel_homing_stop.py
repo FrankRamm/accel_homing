@@ -10,6 +10,7 @@ request, and switch themselves off when they disagree with that detector.
 
 import gc
 import logging
+import math
 import sys
 import threading
 
@@ -28,6 +29,14 @@ LEASE_HEADROOM = 1.25       # the measured delivery need times this, plus LEASE_
 LEASE_TRANSIT = 0.002       # s allowed for a renewal to reach the stepper MCU
 LEASE_STEP = 0.001          # s a renewal must move the stop time later to be worth sending
 MIN_PUSH, MAX_PUSH = 0.2, 20.0   # mm accepted for max_push
+MCU_HOME_CMD = ("adxl345_home oid=%c trsync_oid=%c axis=%c low=%hi high=%hi"
+                " trigger_reason=%c clock=%u")
+MCU_QUERY_CMD = "adxl345_query_home oid=%c"
+MCU_STATE_MSG = "adxl345_home_state oid=%c armed=%c fired=%c clock=%u value=%hi"
+MCU_CHIPS = ("adxl345",)    # drivers the firmware patch exists for
+MCU_ARM_DELAY = 0.002       # s after arm before the MCU compares: its FIFO then holds later samples only
+MCU_DISARM = 255            # axis number that disarms
+MCU_EARLY_TOLERANCE = 0.0005    # s an MCU stop may precede the batch onset sample (clock estimates)
 
 
 def gc_interface(reactor):
@@ -230,6 +239,24 @@ class _RawState:
         self.sample_time = self.host_time = self.request_time = None
 
 
+def batch_only(owner, attempt):
+    """Why only the batch path can stop this move, or None."""
+    if attempt.experimental is not None or attempt.experimental_observe \
+            or attempt.mapped_compare_max_age_s is not None:
+        return "ACCEL_HOMING_EXPERIMENT measures the batch path"
+    if getattr(owner, "troubleshoot", None) is not None:
+        return "diagnostic capture measures the batch path"
+    if owner.beta_capture is not None or owner.beta_motion_capture is not None:
+        return "Beta capture measures the batch path"
+    if getattr(owner.workflows, "gentle_homing", False):
+        return "gentle homing times its contact on the batch path"
+    if attempt.notch is not None:
+        return "the notch filter runs on the batch path"
+    if attempt.vector_mode and attempt.axis_mapping is None:
+        return "the XYZ magnitude detector runs on the batch path"
+    return None
+
+
 class RawStop:
     """Requests the stop of a batch-accelerometer home from the serial reader thread.
 
@@ -271,25 +298,11 @@ class RawStop:
             self.tap.snapshot_clock()
 
     def _unsupported(self, attempt):
-        owner = self.owner
         if self.off is not None:
             return self.off
         if attempt.axis in self.stopped:
             return self.stopped[attempt.axis]
-        if attempt.experimental is not None or attempt.experimental_observe \
-                or attempt.mapped_compare_max_age_s is not None:
-            return "ACCEL_HOMING_EXPERIMENT measures the batch path"
-        if getattr(owner, "troubleshoot", None) is not None:
-            return "diagnostic capture measures the batch path"
-        if owner.beta_capture is not None or owner.beta_motion_capture is not None:
-            return "Beta capture measures the batch path"
-        if getattr(owner.workflows, "gentle_homing", False):
-            return "gentle homing times its contact on the batch path"
-        if attempt.notch is not None:
-            return "the notch filter runs on the batch path"
-        if attempt.vector_mode and attempt.axis_mapping is None:
-            return "the XYZ magnitude detector runs on the batch path"
-        return None
+        return batch_only(self.owner, attempt)
 
     def prepare(self, attempt):
         """Reactor thread, before the attempt becomes visible to the serial thread."""
@@ -421,6 +434,181 @@ class RawStop:
                 "mode": {axis: self.mode.get(axis, SHADOW) for axis in ("x", "y")
                          if self.off is None and axis not in self.stopped},
                 "stopped": dict(self.stopped), "homes": dict(self.homes)}
+
+
+class McuTrigger:
+    """Stops a batch-accelerometer home from the accelerometer's own MCU.
+
+    Needs MCU firmware with the accel_homing patch. The accelerometer driver
+    in the MCU then compares every sample it reads with a range and triggers
+    the homing trsync itself. That stops steppers on the same MCU at once and
+    steppers on other MCUs through Klipper's C dispatcher; Python is not in
+    that path. The homing dispatch is created on the accelerometer's MCU for
+    it, like the dispatch of a real endstop there.
+
+    The batch detector still finds the onset and gives Klipper the trigger
+    time. The range is never tighter than its threshold, so every sample that
+    stops the move here also triggers there. A stop it does not confirm, or
+    one that came before its onset sample, fails the home and switches this
+    off until restart.
+    """
+
+    def __init__(self, owner, enabled):
+        self.owner = owner
+        self.off = None if enabled else "mcu_trigger is off"
+        self.sensor = self.mcu = None
+        self.home_cmd = self.query_cmd = None
+        self.stopped = None         # reason, until restart
+        self.homes = {"mcu_first": 0, "host_first": 0, "host_only": 0, "disagreed": 0}
+
+    def setup(self, sensor, name):
+        """Config time. Returns a reason if this sensor cannot be used."""
+        if self.off is not None:
+            return None
+        if name.split()[0] not in MCU_CHIPS:
+            return "mcu_trigger supports %s only, not %s" % (", ".join(MCU_CHIPS), name)
+        if getattr(sensor, "mcu", None) is None or getattr(sensor, "oid", None) is None \
+                or getattr(sensor, "axes_map", None) is None:
+            return "the %s driver has no mcu, oid and axes_map" % name
+        self.sensor, self.mcu = sensor, sensor.mcu
+        return None
+
+    def dispatch_mcu(self, stepper_mcu):
+        """The MCU an endstop of this module creates its homing dispatch on."""
+        return stepper_mcu if self.mcu is None else self.mcu
+
+    def connect(self, queue_for):
+        """Reactor thread at connect. Returns a reason if the firmware lacks the patch."""
+        if self.off is not None:
+            return None
+        try:
+            queue = queue_for(self.mcu)
+            self.home_cmd = self.mcu.lookup_command(MCU_HOME_CMD, cq=queue)
+            self.query_cmd = self.mcu.lookup_query_command(
+                MCU_QUERY_CMD, MCU_STATE_MSG, oid=self.sensor.oid, cq=queue)
+        except Exception as exc:
+            return str(exc)
+        return None
+
+    def _unsupported(self, endstop, attempt):
+        if self.off is not None:
+            return self.off
+        if self.stopped is not None:
+            return self.stopped
+        trsyncs = getattr(endstop._dispatch, "_trsyncs", None)
+        if not trsyncs or trsyncs[0].get_mcu() is not self.mcu:
+            return "the homing dispatch is not on the accelerometer MCU"
+        return batch_only(self.owner, attempt)
+
+    def arm(self, endstop, attempt, hit_reason):
+        """Reactor thread, once the dispatch of this move has started."""
+        attempt.mcu_trigger = None
+        attempt.mcu_trigger_skipped = self._unsupported(endstop, attempt)
+        if attempt.mcu_trigger_skipped is not None:
+            return
+        try:
+            raw_axis, scale = self.sensor.axes_map[attempt.index]
+            # Detector units per chip count; the driver's scale carries the sign.
+            per_count = scale / GRAVITY / self.owner.backend.count_g
+            base, limit = attempt.baseline, attempt.configured_limit_raw
+            ends = sorted(((base - limit) / per_count, (base + limit) / per_count))
+            # Outside [low, high] is over the batch detector's limit as well.
+            low = max(-32768, int(math.floor(ends[0])))
+            high = min(32767, int(math.ceil(ends[1])))
+            if raw_axis not in (0, 1, 2) or low >= high:
+                raise ValueError("axis %r, range %r to %r" % (raw_axis, low, high))
+        except Exception as exc:
+            attempt.mcu_trigger_skipped = "no usable range for this move (%s)" % exc
+            return
+        clock = self.mcu.print_time_to_clock(attempt.arm_time + MCU_ARM_DELAY)
+        self.home_cmd.send([self.sensor.oid, endstop._dispatch.get_oid(), raw_axis, low, high,
+                            hit_reason, clock])
+        attempt.mcu_trigger = {"axis": raw_axis, "low": low, "high": high, "fired": None,
+                               "fire_time": None, "value": None}
+
+    def _read(self, state):
+        try:
+            params = self.query_cmd.send([self.sensor.oid])
+            state["fired"] = bool(params["fired"])
+            if state["fired"]:
+                clock = self.mcu.clock32_to_clock64(params["clock"])
+                state["fire_time"] = self.mcu.clock_to_print_time(clock)
+                state["value"] = params["value"]
+        except Exception:
+            logging.exception("accel_homing: could not read the MCU trigger state")
+
+    def await_validation(self, attempt):
+        """Reactor thread, after the move has ended: let the batch detector reach an MCU stop."""
+        state = getattr(attempt, "mcu_trigger", None)
+        if state is None:
+            return
+        self._read(state)
+        if not state["fired"]:
+            return
+        reactor = self.owner.reactor
+        deadline = reactor.monotonic() + CONFIRM_TIMEOUT
+        while not attempt.done:
+            now = reactor.monotonic()
+            if now >= deadline:
+                self.owner.fail_unconfirmed_stop(attempt, "mcu_stop_unconfirmed")
+                return
+            reactor.pause(now + 0.001)
+
+    def release(self, attempt):
+        """Reactor thread, after disarm."""
+        if getattr(attempt, "mcu_trigger", None) is None:
+            return
+        try:
+            self.home_cmd.send([self.sensor.oid, 0, MCU_DISARM, 0, 0, 0, 0])
+        except Exception:
+            logging.exception("accel_homing: could not disarm the MCU trigger")
+
+    def conclude(self, attempt, onset_time):
+        """Reactor thread, at disarm: compare with the validated result.
+
+        May turn an impact into the mcu_stop_early failure.
+        """
+        state = getattr(attempt, "mcu_trigger", None)
+        if state is None:
+            return {"armed": False, "reason": getattr(attempt, "mcu_trigger_skipped", None)}
+        result = {"armed": True, "fired": state["fired"], "value": state["value"],
+                  "after_onset_ms": None, "first": None, "agreed": None}
+        impact = attempt.reason == "impact" and onset_time is not None
+        problem = None
+        if state["fired"] and impact:
+            after = state["fire_time"] - onset_time
+            result["after_onset_ms"] = round(after * 1000.0, 3)
+            if after < -MCU_EARLY_TOLERANCE:
+                # The steppers had stopped before that sample: it is not the contact.
+                problem = ("it stopped the move %.2f ms before the sample the batch detector"
+                           " triggered on" % (-after * 1000.0))
+                attempt.reason = "mcu_stop_early"
+            else:
+                request = attempt.request_time
+                first = "mcu" if request is None or state["fire_time"] <= request else "host"
+                result["first"], result["agreed"] = first, True
+                self.homes[first + "_first"] += 1
+        elif state["fired"] and attempt.reason in (None, "mcu_stop_unconfirmed"):
+            problem = "the batch detector found no impact where it stopped the move"
+        elif impact and state["fired"] is False:
+            self.homes["host_only"] += 1
+        if problem is not None:
+            result["agreed"] = False
+            self.homes["disagreed"] += 1
+            self.stopped = "off until restart: " + problem
+            self.owner._notice("accel_homing: %s MCU trigger switched off until Klipper restarts: %s."
+                               " That home was rejected. Please report this with your sensor, board"
+                               " and Klipper/Kalico version" % (attempt.axis.upper(), problem))
+        return result
+
+    def describe(self):
+        if self.off is not None:
+            return "off" if self.off == "mcu_trigger is off" else "off (%s)" % self.off
+        return self.stopped or "on"
+
+    def get_status(self):
+        return {"enabled": self.off is None, "reason": self.off or self.stopped,
+                "homes": dict(self.homes)}
 
 
 class _FirstLease:
