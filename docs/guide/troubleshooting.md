@@ -499,6 +499,30 @@ from each other within 25 ms during a home. Look at the link of the
 accelerometer's MCU (cable, CAN bus load), or set
 [`max_push`](configuration.md#push-limit), which takes that timeout over.
 
+### Interrupt pin
+
+Only with [`interrupt_pin`](../advanced/interrupt-pin.md).
+
+**What you see:** Klipper does not start, with a line that begins
+`accel_homing: interrupt_pin`.
+
+The line names the reason: the pin is used by another section or is on
+another MCU than the ADXL345, the sensor is not an ADXL345, its `rate` is
+not 3200, or `mcu_trigger` is set as well. Compare the pin with the
+[board table](../advanced/interrupt-pin.md#boards), or remove
+`interrupt_pin`.
+
+**What you see:** `MCU trigger switched off until Klipper restarts`, and
+homing goes on.
+
+The chip reported a reading over its threshold while the toolhead was at
+rest, or one of its registers could not be written. Homing continues through
+the host. Check the pin and `interrupt_output` against the board, and please
+report it with the board and the Klipper or Kalico version.
+
+The two rejected homes and the `Communication timeout during homing` under
+[MCU trigger](#mcu-trigger) apply here in the same way.
+
 ### Push limit stopped or refused the home
 
 Only with [`max_push`](configuration.md#push-limit).

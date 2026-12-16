@@ -752,6 +752,10 @@ class BeaconAccelHoming:
         self.trigger_interpolation = _stop.flag(config, "trigger_interpolation", True)
         # Let patched accelerometer firmware stop the move itself; off unless set.
         self.mcu_trigger_enabled = _stop.flag(config, "mcu_trigger", False)
+        # Or the chip's own interrupt output, on boards that connect it; off unless set.
+        self.interrupt_pin = _stop.interrupt_option(config)
+        if self.interrupt_pin is not None and self.mcu_trigger_enabled:
+            raise config.error("accel_homing: set mcu_trigger or interrupt_pin, not both")
         # Largest commanded travel in mm without fresh accelerometer data; 0 is off.
         shared_push = config.getfloat("max_push", 0.0, minval=0.0)
         self.max_push = {a: config.getfloat("%s_max_push" % a, shared_push, minval=0.0)
@@ -793,12 +797,15 @@ class BeaconAccelHoming:
         # Driver runtime maps cannot distinguish an explicit identity from defaults.
         self.sensor_config = config.getsection(self.sensor_name)
         self.backend = None if self.is_beacon else ConfiguredAccelBackend(self, config, self.sensor)
-        self.mcu_trigger = _stop.McuTrigger(self, self.mcu_trigger_enabled)
-        problem = ("mcu_trigger needs a configured accelerometer, not Beacon" if self.is_beacon
-                   and self.mcu_trigger_enabled else
+        self.mcu_trigger = (_stop.McuTrigger(self, self.mcu_trigger_enabled)
+                            if self.interrupt_pin is None
+                            else _stop.InterruptTrigger(self, *self.interrupt_pin))
+        option = self.mcu_trigger.OPTION
+        problem = ("%s needs a configured accelerometer, not Beacon" % option if self.is_beacon
+                   and self.mcu_trigger.off is None else
                    self.mcu_trigger.setup(self.sensor, self.sensor_name))
         if problem:
-            raise config.error("accel_homing: %s. Remove mcu_trigger" % problem)
+            raise config.error("accel_homing: %s. Remove %s" % (problem, option))
         frequency = config.getfloat("notch_frequency", 0.0)
         q = config.getfloat("notch_q", 10.0)
         try:
@@ -941,9 +948,7 @@ class BeaconAccelHoming:
             endstop.setup_trigger(self._trigger_command)
         missing = self.mcu_trigger.connect(self._stop_queue)
         if missing:
-            raise self.printer.config_error(
-                "accel_homing: mcu_trigger needs accelerometer MCU firmware with the accel_homing"
-                " patch (%s). See docs/advanced/mcu-trigger.md, or remove mcu_trigger" % missing)
+            raise self.printer.config_error("accel_homing: " + self.mcu_trigger.MISSING % missing)
         missing = self.push_limit.connect(self.endstops, self._stop_queue)
         if missing:
             raise self.printer.config_error(
@@ -5339,8 +5344,8 @@ class BeaconAccelHoming:
             "%s %s" % (axis.upper(), self.push_limit.describe(axis)) for axis in sorted(AXES))
             + " (max_push: the stepper MCU stops a home by itself after that much travel"
               " without fresh accelerometer data; off keeps Klipper's own timeout)")
-        gcmd.respond_info("accel_homing: MCU trigger %s (mcu_trigger: patched accelerometer"
-                          " firmware stops the move itself)" % self.mcu_trigger.describe())
+        gcmd.respond_info("accel_homing: MCU trigger %s (%s)"
+                          % (self.mcu_trigger.describe(), self.mcu_trigger.HOW))
         guard = self.stall_guard.get_status()
         gcmd.respond_info("accel_homing: stall guard %s" % (
             "off" if not guard["enabled"] else

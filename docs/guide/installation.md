@@ -163,7 +163,8 @@ Klipper does not start while they remain. With the printer idle:
    `x_notch_frequency`, `x_notch_q`, `y_notch_frequency`, `y_notch_q`,
    `cruise_threshold`, `x_cruise_threshold`, `y_cruise_threshold`,
    `fast_stop`, `stall_guard`, `max_push`, `x_max_push`, `y_max_push`,
-   `trigger_interpolation`, `mcu_trigger`.
+   `trigger_interpolation`, `mcu_trigger`, `interrupt_pin`,
+   `interrupt_output`.
    Keep `back_off_dist` at 20 mm or less.
 2. In the SAVE_CONFIG block, delete every `#*# [accel_homing_model NAME]`
    section that contains `#*# version = 2` (a model saved with a notch filter).

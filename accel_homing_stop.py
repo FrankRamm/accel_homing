@@ -37,11 +37,45 @@ MCU_CHIPS = ("adxl345",)    # drivers the firmware patch exists for
 MCU_ARM_DELAY = 0.002       # s after arm before the MCU compares: its FIFO then holds later samples only
 MCU_DISARM = 255            # axis number that disarms
 MCU_EARLY_TOLERANCE = 0.0005    # s an MCU stop may precede the batch onset sample (clock estimates)
+# ADXL345 activity interrupt, from its datasheet (Interrupts, Register Definitions).
+REG_THRESH_ACT, REG_ACT_INACT_CTL = 0x24, 0x27
+REG_INT_ENABLE, REG_INT_MAP, REG_INT_SOURCE = 0x2E, 0x2F, 0x30
+INT_ACTIVITY = 0x10         # bit D4 of INT_ENABLE, INT_MAP and INT_SOURCE
+ACT_X_ENABLE = 0x40         # ACT_INACT_CTL: D6 X, D5 Y, D4 Z; D7 clear compares the reading itself
+ACT_COUNTS = 16             # chip counts per THRESH_ACT step: 62.5 mg at 3.9 mg per count
+ACT_STEPS_MAX = 255
+INTERRUPT_RATE = 3200       # Hz; only there the chip compares the samples the driver reads
+INTERRUPT_OUTPUTS = ("int1", "int2")
+PIN_CONFIG_CMD = "config_endstop oid=%d pin=%s pull_up=0"
+PIN_RESET_CMD = ("endstop_home oid=%d clock=0 sample_ticks=0 sample_count=0 rest_ticks=0"
+                 " pin_value=0 trsync_oid=0 trigger_reason=0")
+PIN_HOME_CMD = ("endstop_home oid=%c clock=%u sample_ticks=%u sample_count=%c rest_ticks=%u"
+                " pin_value=%c trsync_oid=%c trigger_reason=%c")
+PIN_QUERY_CMD = "endstop_query_state oid=%c"
+PIN_STATE_MSG = "endstop_state oid=%c homing=%c next_clock=%u pin_value=%c"
+PIN_SAMPLE_TIME, PIN_SAMPLE_COUNT = 0.000015, 4     # Klipper's own endstop debounce
+PIN_REST_TIME = 0.0001      # s between two looks at the pin
+PIN_LEAD = 0.050            # s the MCU gets the pin check ahead of its start, at least
+PIN_SETUP_TIME = 0.100      # s before the move starts that the chip may still be set up
 
 
 def flag(config, name, default):
     """A boolean option that is usually absent."""
     return default if config.get(name, None) is None else config.getboolean(name)
+
+
+def interrupt_option(config):
+    """(pin, chip output) of interrupt_pin and interrupt_output, or None when not set."""
+    pin, output = config.get("interrupt_pin", None), config.get("interrupt_output", None)
+    if pin is None or not pin.strip():
+        if output is not None:
+            raise config.error("accel_homing: interrupt_output needs interrupt_pin")
+        return None
+    output = INTERRUPT_OUTPUTS[0] if output is None else output.strip().lower()
+    if output not in INTERRUPT_OUTPUTS:
+        raise config.error("accel_homing: interrupt_output must be %s, not %s"
+                           % (" or ".join(INTERRUPT_OUTPUTS), output))
+    return pin.strip(), output
 
 
 def await_detector(owner, attempt, failure):
@@ -462,6 +496,11 @@ class McuTrigger:
     off until restart.
     """
 
+    OPTION = "mcu_trigger"
+    HOW = "mcu_trigger: patched accelerometer firmware stops the move itself"
+    MISSING = ("mcu_trigger needs accelerometer MCU firmware with the accel_homing patch (%s)."
+               " See docs/advanced/mcu-trigger.md, or remove mcu_trigger")
+
     def __init__(self, owner, enabled):
         self.owner = owner
         self.off = None if enabled else "mcu_trigger is off"
@@ -610,6 +649,195 @@ class McuTrigger:
     def get_status(self):
         return {"enabled": self.off is None, "reason": self.off or self.stopped,
                 "homes": dict(self.homes)}
+
+
+class InterruptTrigger(McuTrigger):
+    """Stops a home from the ADXL345's own interrupt output, on stock firmware.
+
+    For boards that connect INT1 or INT2 of the chip to an input of the MCU
+    that reads it. The chip raises that output when a reading on the homing
+    axis exceeds its activity threshold, and the MCU's ordinary endstop code
+    watches the input and triggers the homing trsync. Everything else is as
+    with the firmware patch: the dispatch is on the accelerometer's MCU, the
+    batch detector judges the home, and a stop it does not confirm switches
+    this off until restart.
+
+    The chip compares the size of its reading, not the change from the
+    resting reading, in steps of 62.5 mg. The threshold is therefore the
+    detector's limit plus the resting reading, rounded up: a reading the chip
+    fires on is over the detector's limit as well. That holds at 3200 Hz
+    only, where the readings the chip compares are the samples the driver
+    gets; at lower rates the chip sees peaks the samples do not show.
+    """
+
+    OPTION = "interrupt_pin"
+    HOW = "interrupt_pin: the accelerometer's interrupt output stops the move itself"
+    MISSING = ("interrupt_pin cannot be used with the firmware of the accelerometer's MCU (%s)."
+               " Remove interrupt_pin")
+
+    def __init__(self, owner, pin, output):
+        McuTrigger.__init__(self, owner, True)
+        self.pin, self.output = pin, output
+        self.oid = self.mcu_pin = None
+        self.sample_ticks = self.rest_ticks = None
+
+    def setup(self, sensor, name):
+        """Config time. Returns a reason if this sensor or pin cannot be used."""
+        if name.split()[0] not in MCU_CHIPS:
+            return "interrupt_pin supports %s only, not %s" % (", ".join(MCU_CHIPS), name)
+        if getattr(sensor, "mcu", None) is None or getattr(sensor, "axes_map", None) is None \
+                or not callable(getattr(sensor, "set_reg", None)) \
+                or not callable(getattr(sensor, "read_reg", None)):
+            return "the %s driver has no mcu, axes_map, set_reg and read_reg" % name
+        if getattr(sensor, "data_rate", None) != INTERRUPT_RATE:
+            return ("interrupt_pin needs rate: %d in [%s]; at a lower rate the chip compares"
+                    " readings the driver does not get" % (INTERRUPT_RATE, name))
+        try:
+            params = self.owner.printer.lookup_object("pins").lookup_pin(self.pin)
+        except Exception as exc:
+            return "interrupt_pin %s cannot be used (%s)" % (self.pin, exc)
+        if params["chip"] is not sensor.mcu:
+            return "interrupt_pin %s is not on the MCU that reads [%s]" % (self.pin, name)
+        self.sensor, self.mcu, self.mcu_pin = sensor, sensor.mcu, params["pin"]
+        self.oid = self.mcu.create_oid()
+        self.mcu.register_config_callback(self._build_config)
+        return None
+
+    def _build_config(self):
+        self.mcu.add_config_cmd(PIN_CONFIG_CMD % (self.oid, self.mcu_pin))
+        self.mcu.add_config_cmd(PIN_RESET_CMD % (self.oid,), on_restart=True)
+
+    def connect(self, queue_for):
+        """Reactor thread at connect. Returns a reason if the endstop commands are missing."""
+        try:
+            queue = queue_for(self.mcu)
+            self.home_cmd = self.mcu.lookup_command(PIN_HOME_CMD, cq=queue)
+            self.query_cmd = self.mcu.lookup_query_command(
+                PIN_QUERY_CMD, PIN_STATE_MSG, oid=self.oid, cq=queue)
+            self.sample_ticks = self.mcu.seconds_to_clock(PIN_SAMPLE_TIME)
+            self.rest_ticks = self.mcu.seconds_to_clock(PIN_REST_TIME)
+        except Exception as exc:
+            return str(exc)
+        return None
+
+    def _steps(self, attempt):
+        """Chip axis and THRESH_ACT value that never fire below the detector's limit."""
+        raw_axis, scale = self.sensor.axes_map[attempt.index]
+        # Detector units per chip count; the chip compares the count's size.
+        per_count = abs(scale / GRAVITY / self.owner.backend.count_g)
+        reach = attempt.configured_limit_raw + abs(attempt.baseline)
+        # A reading the chip fires on is at least `steps` steps from zero,
+        # which is more than the limit away from the resting reading.
+        steps = int(math.floor(reach / (ACT_COUNTS * per_count))) + 1
+        if raw_axis not in (0, 1, 2):
+            raise ValueError("axis %r" % (raw_axis,))
+        if not 1 <= steps <= ACT_STEPS_MAX:
+            raise ValueError("it needs step %d of the chip's %d" % (steps, ACT_STEPS_MAX))
+        return raw_axis, steps
+
+    def _program(self, raw_axis, steps):
+        """Reactor thread, toolhead at rest. Returns a reason if the chip is not usable."""
+        sensor = self.sensor
+        sensor.set_reg(REG_INT_ENABLE, 0x00)    # the datasheet asks for this while configuring
+        sensor.set_reg(REG_THRESH_ACT, steps)
+        sensor.set_reg(REG_ACT_INACT_CTL, ACT_X_ENABLE >> raw_axis)
+        sensor.set_reg(REG_INT_MAP, INT_ACTIVITY if self.output == "int2" else 0x00)
+        sensor.read_reg(REG_INT_SOURCE)         # reading it clears an earlier event
+        sensor.set_reg(REG_INT_ENABLE, INT_ACTIVITY)
+        if sensor.read_reg(REG_INT_SOURCE) & INT_ACTIVITY:
+            return "the chip reported a reading over the threshold with the toolhead at rest"
+        return None
+
+    def _now(self):
+        """Print time now, or None."""
+        try:
+            return self.owner.main_mcu.estimated_print_time(self.owner.reactor.monotonic())
+        except Exception:
+            return None
+
+    def _quiet(self):
+        """Stop watching the pin and take the interrupt off it."""
+        try:
+            self.home_cmd.send([self.oid, 0, 0, 0, 0, 0, 0, 0])
+        except Exception:
+            logging.exception("accel_homing: could not stop watching the interrupt pin")
+        try:
+            self.sensor.set_reg(REG_INT_ENABLE, 0x00)
+        except Exception:
+            logging.exception("accel_homing: could not switch the accelerometer interrupt off")
+
+    def arm(self, endstop, attempt, hit_reason):
+        """Reactor thread, once the dispatch of this move has started."""
+        attempt.mcu_trigger = None
+        attempt.mcu_trigger_skipped = self._unsupported(endstop, attempt)
+        if attempt.mcu_trigger_skipped is not None:
+            return
+        try:
+            raw_axis, steps = self._steps(attempt)
+        except Exception as exc:
+            attempt.mcu_trigger_skipped = "no usable threshold for this move (%s)" % exc
+            return
+        now = self._now()
+        if now is not None and attempt.arm_time - now < PIN_SETUP_TIME:
+            # Setting the chip up waits for its answers. That must not make
+            # the host late with the move itself.
+            attempt.mcu_trigger_skipped = ("the move starts in %.0f ms, too soon to set the chip up"
+                                           % ((attempt.arm_time - now) * 1000.0))
+            return
+        try:
+            problem = self._program(raw_axis, steps)
+        except Exception as exc:
+            problem = "the chip's interrupt could not be set up (%s)" % exc
+        if problem is not None:
+            # The host stops this home and the later ones, as without the option.
+            self._quiet()
+            self.stopped = attempt.mcu_trigger_skipped = "off until restart: " + problem
+            self.owner._notice("accel_homing: %s MCU trigger switched off until Klipper restarts: %s."
+                               " Homing continues through the host. Please report this with your"
+                               " board and Klipper/Kalico version" % (attempt.axis.upper(), problem))
+            return
+        start, now = attempt.arm_time + MCU_ARM_DELAY, self._now()
+        if now is not None:
+            start = max(start, now + PIN_LEAD)      # the chip took long to answer
+        # Sent at once, not held for its clock: nothing may wait in front of
+        # a stop request on this queue.
+        self.home_cmd.send([self.oid, self.mcu.print_time_to_clock(start), self.sample_ticks,
+                            PIN_SAMPLE_COUNT, self.rest_ticks, 1, endstop._dispatch.get_oid(),
+                            hit_reason])
+        attempt.mcu_trigger = {"axis": raw_axis, "steps": steps, "start": start, "fired": None,
+                               "fire_time": None, "value": None}
+
+    def _read(self, state):
+        try:
+            params = self.query_cmd.send([self.oid])
+            state["fired"] = False
+            if params["pin_value"]:
+                # The chip holds its output until INT_SOURCE is read. The MCU
+                # noted the first look that found it set.
+                clock = self.mcu.clock32_to_clock64(params["next_clock"]) - self.rest_ticks
+                fire_time = self.mcu.clock_to_print_time(clock)
+                if fire_time >= state["start"] - PIN_REST_TIME:     # else a note of an earlier home
+                    state["fired"], state["fire_time"] = True, fire_time
+        except Exception:
+            state["fired"] = None
+            logging.exception("accel_homing: could not read the interrupt pin state")
+
+    def release(self, attempt):
+        """Reactor thread, after disarm."""
+        if getattr(attempt, "mcu_trigger", None) is not None:
+            self._quiet()
+
+    def conclude(self, attempt, onset_time):
+        result = McuTrigger.conclude(self, attempt, onset_time)
+        result["source"] = "interrupt_pin"
+        state = getattr(attempt, "mcu_trigger", None)
+        if state is not None:
+            result["threshold_steps"] = state["steps"]
+        return result
+
+    def get_status(self):
+        return dict(McuTrigger.get_status(self), source="interrupt_pin", pin=self.pin,
+                    output=self.output)
 
 
 class _FirstLease:

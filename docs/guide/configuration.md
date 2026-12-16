@@ -457,6 +457,20 @@ in between. The normal detector still sets the position. See
 | --- | --- | --- |
 | `mcu_trigger` | `False` | Let patched ADXL345 firmware stop the move itself. Klipper does not start with it on unpatched firmware. |
 
+### Interrupt pin
+
+Off by default, experimental, ADXL345 only, and only for boards that connect
+the chip's interrupt output to their MCU. The chip then stops the homing move
+through that pin, on stock firmware, without the host in between. The normal
+detector still sets the position. See
+[Interrupt pin](../advanced/interrupt-pin.md) for the boards and their pins
+before setting it.
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `interrupt_pin` | unset (off) | MCU pin that INT1 or INT2 of the ADXL345 is connected to, on the MCU that reads the chip. For example `cartographer:PA1`. Not together with `mcu_trigger`. |
+| `interrupt_output` | `int1` | Which output of the chip that pin is connected to: `int1` or `int2`. |
+
 ## Trigger position between samples (dev)
 
 The detector stops the move at the first sample over the threshold. The

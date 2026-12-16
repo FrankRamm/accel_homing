@@ -319,6 +319,54 @@ gets `mcu_trigger` with `armed`, `fired`, `value`, `after_onset_ms`, `first`
 The host's stop request still goes to every trsync of the dispatch, the one
 on the accelerometer's MCU included, and the push limit leases all of them.
 
+## Interrupt pin
+
+`interrupt_pin` is the same stop without a firmware patch, for boards that
+connect INT1 or INT2 of the ADXL345 to their MCU. `InterruptTrigger` in
+`accel_homing_stop.py` replaces the two patch commands with the chip's
+activity interrupt and Klipper's own endstop commands; the dispatch
+placement, `home_wait`, the two failures and the record are shared with the
+MCU trigger.
+
+At config time the pin is reserved through `pins.lookup_pin` and becomes a
+`config_endstop` object on the accelerometer's MCU. No Klipper endstop
+object is created for it, so it has no trsync of its own.
+
+`home_start` programs the chip after the dispatch has started, with the
+toolhead at rest, through the driver's `set_reg` and `read_reg`. Each of
+those waits for the chip's answer, so a move that starts less than 0.1 s
+later is left to the host instead. The sequence:
+`INT_ENABLE` 0, `THRESH_ACT`, `ACT_INACT_CTL` with the one chip axis the
+detector reads and dc coupling, `INT_MAP`, a read of `INT_SOURCE` to clear an
+earlier event, `INT_ENABLE` with the activity bit, and a second read of
+`INT_SOURCE`. An activity bit in that read, or a write that fails, switches
+the feature off until restart; the home continues through the host.
+
+The chip compares the magnitude of its reading with `THRESH_ACT` in steps of
+62.5 mg, which are 16 chip counts. With `k` the size of the driver's scale of
+that column in detector units per chip count, the value is
+`floor((limit + |baseline|) / (16 k)) + 1`, for the configured limit: a
+reading of that many steps is more than `limit` away from the baseline. A
+value above 255 is not armed.
+
+`endstop_home` then makes the MCU look at the pin every 0.1 ms, with
+Klipper's four samples 15 us apart, from 2 ms after arm or 50 ms after the
+command is sent, whichever is later. It is sent on the plugin's stop queue
+without a request clock, so that it never waits in front of a stop request.
+The chip holds its output until `INT_SOURCE` is read, so no event is missed
+between two looks.
+
+`home_wait` reads `endstop_query_state`. A set pin means the chip fired, and
+`next_clock` minus the 0.1 ms is when the MCU first saw it; a time before the
+start of this move is the note of an earlier home and counts as not fired.
+The driver stamps a sample about one and a half sample periods before the
+chip makes it available, so the pin should be seen about 0.5 ms after the
+onset sample. After the move the pin check and `INT_ENABLE` are cleared.
+
+The record's `mcu_trigger` has `source: interrupt_pin` and
+`threshold_steps`; `value` stays empty, since the chip does not report the
+reading it fired on.
+
 ## Trigger position between samples
 
 `_onset` and `_inspect_vector` find the first sample whose reading is over
