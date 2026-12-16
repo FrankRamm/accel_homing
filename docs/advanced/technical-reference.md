@@ -62,6 +62,13 @@ and acquires a fresh contiguous reference. The default `baseline_time` is
 0.1 s with at least 50 samples. Earlier buffered impacts cannot supply that
 fresh reference. Preparation can time out if no usable window arrives.
 
+When the session also moves another axis off its stop, that move and the
+`baseline_time` after it run inside `enable_settle_time` instead of after it.
+The reference is still taken at least `enable_settle_time` after the motors
+switch on and at least `baseline_time` after that move ends. Only a printer
+whose second axis has its own motor (cartesian) enables a motor and backs
+another axis off in one session.
+
 Simple mapped-axis references estimate only a fresh resting offset; the quiet gates
 below do not apply to them. They still need valid, fresh, contiguous data.
 

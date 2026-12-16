@@ -184,7 +184,7 @@ finite. Sensor timing options do not make host-delivered stopping real time.
 | `x_min_home_dist`, `y_min_home_dist` | `min_home_dist` | Per-axis override. |
 | `cruise_threshold` | Saved model, else off | Lower trigger threshold in g that replaces the axis threshold once the homing move cruises: after the acceleration ramp plus 0.25 s. Replaces the value calibration saved; 0 disables. See [cruise threshold](#cruise-threshold-dev). |
 | `x_cruise_threshold`, `y_cruise_threshold` | `cruise_threshold` | Per-axis override; also replaces the saved value, 0 included. |
-| `enable_settle_time` | `0.25` | Seconds after enabling disabled homing motors; 0–2. |
+| `enable_settle_time` | `0.25` | Seconds after enabling disabled homing motors; 0–2. Another axis backing off its stop, and the `baseline_time` after that move, count towards it. |
 | `baseline_time` | `0.1` | Fresh reference duration in seconds; 0.05–1, with at least 50 contiguous samples. |
 | `baseline_batches` | `25` | Retained baseline batch capacity; integer 10–200. |
 | `baseline_noise_floor` | `0.7` | Generic legacy quiet-reference floor in g; 0–0.7. Does not apply to the simple mapped-axis detector or change native Beacon's separate policy. |

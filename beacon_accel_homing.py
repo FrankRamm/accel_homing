@@ -1880,8 +1880,16 @@ class BeaconAccelHoming:
         self.preparing = True
         try:
             self._limit_accel()
-            self._enable_motors(list(axes)[0])
+            enabled_at = self._enable_motors(list(axes)[0], settle=False)
             self._back_off_others(list(axes)[0])
+            if enabled_at is not None:
+                # The motors settle while another axis backs off its stop and
+                # that move settles, not before it: both waits end together.
+                queued = self.toolhead.get_last_move_time() - enabled_at
+                if queued <= 0.0:
+                    self.toolhead.dwell(self.enable_settle_time)
+                elif queued < self.enable_settle_time:
+                    self.toolhead.dwell(self.enable_settle_time - queued)
             if not self.homing_active or self.session_axes is not axes:
                 raise self.printer.command_error("accel_homing: homing preparation cancelled")
             self.last_batch = None
@@ -1914,11 +1922,12 @@ class BeaconAccelHoming:
         except Exception:
             return None
 
-    def _enable_motors(self, axis):
+    def _enable_motors(self, axis, settle=True):
         """Switch on the motors of the homing move before the resting reading.
         Klipper switches a motor on with its first step, and the snap of motors
         that were off (after M84 or a failed home) fired the trigger at the start
-        of the move."""
+        of the move. Returns the print time they switch on at, None if all were
+        on. Without settle the caller lets enable_settle_time pass after it."""
         stepper_enable = self.printer.lookup_object("stepper_enable", None)
         kin = self.toolhead.get_kinematics()
         if stepper_enable is None or kin is None:
@@ -1940,7 +1949,9 @@ class BeaconAccelHoming:
             line.motor_enable(print_time)
         logging.info("beacon_accel_homing: switched on %d motors before homing %s",
                      len(lines), axis.upper())
-        self.toolhead.dwell(self.enable_settle_time)
+        if settle:
+            self.toolhead.dwell(self.enable_settle_time)
+        return print_time
 
     def _back_off_others(self, homing_axis):
         """Move axes this module homed off their stops before homing another one.
