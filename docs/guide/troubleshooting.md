@@ -393,6 +393,10 @@ Checks:
 - A large `stop_request_after_onset_ms` points to a slow or batched sensor
   stream or a busy host; a large push with a small request delay points to the
   stepper MCU or its connection.
+- An occasional home with a much larger push than the others, or an
+  occasional `no fresh accelerometer data` while the sensor is fine, points
+  to a pause of the host itself. Keep the
+  [stall guard](configuration.md#stall-guard) on.
 - On Kalico, check the X/Y TMC `home_current`. Installers before this version
   commented it out, so the motors home at `run_current` and push harder into
   the stop. Reinstalling prints a note for each such line; uncomment it by

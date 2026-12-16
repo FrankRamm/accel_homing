@@ -204,6 +204,32 @@ its serial reader thread. The delay that remains is the sensor MCU filling a
 block (10 samples for an ADXL345, 8 for the other drivers), the link, and the
 stop command.
 
+## Stall guard
+
+A garbage collection holds the interpreter lock for its whole duration, so
+neither the reactor nor a serial reader thread runs: no detection, no
+watchdog, no stop request. Klipper and Kalico disable automatic collection
+and collect when the reactor is idle, which an armed homing move mostly is.
+Kalico and older Klipper gate that with the reactor's `_check_gc`; current
+Klipper collects from the reactor's idle notifier and freezes its start-up
+heap, which makes its full collections much shorter.
+
+`stall_guard` starts when `_prepare_reference` has seen the queued moves
+finish. If at least 700 containers were allocated since the last collection
+(the reactor's own rule), it runs the collection the reactor would run, at
+the same generation. It then sets `_check_gc` to false, or replaces the idle
+notifier with one that does nothing, disables Python's automatic collection
+if it was on, and sets the thread switch interval to 0.5 ms unless it is
+already shorter. `disarm`, the end of the homing session, motor-off, shutdown
+and disconnect restore all of it; a notifier that something else set in the
+meantime is left in place. A reactor with neither interface only gets the
+automatic collection and switch interval part.
+
+It does not cover an explicit `gc.collect()` by other code, a C extension
+that holds the interpreter lock, or pauses outside Python (the operating
+system, the link). ACCEL_HOMING_EXPERIMENT homes are left to that command's
+`GC_GUARD`, which uses the same two reactor interfaces.
+
 ## Calibration qualification and saving
 
 Current simple calibration uses the selected sensor's explicit map, or learns

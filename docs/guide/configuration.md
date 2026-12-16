@@ -383,6 +383,27 @@ blocks (old Klipper `api_dump`), and after any
 [disagreement with the normal detector](troubleshooting.md#fast-stop-switched-off)
 until Klipper restarts.
 
+### Stall guard
+
+Python pauses every thread of the Klipper host while it collects garbage. A
+full collection takes tens of milliseconds on a small host, more on Kalico
+and older Klipper, which collect the whole heap each time. If one starts just
+before the carriage reaches the stop, the motor pushes for as long as it
+lasts, or the home fails with `no fresh accelerometer data`. A busy main
+thread can also keep the thread that reads the sensor waiting for up to 5 ms.
+
+With `stall_guard` the plugin runs a collection that is due before the
+resting reading, while nothing moves, and holds further collection until the
+homing move is disarmed. It also lets Python switch threads every 0.5 ms
+during that time. Both are put back afterwards, also when the home fails.
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `stall_guard` | `True` | Hold garbage collection and shorten the thread switch interval from the resting reading until the move is disarmed. `False` leaves both alone. |
+
+`ACCEL_HOMING_STATUS` shows `stall guard on` or `off`. ACCEL_HOMING_EXPERIMENT
+keeps its own `GC_GUARD` choice for its homes.
+
 ## Experimental notch filter (dev)
 
 This optional filter removes one vibration frequency from the sensor signal. It is part of the test version. It is optional.

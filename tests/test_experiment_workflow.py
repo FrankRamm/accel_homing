@@ -339,6 +339,31 @@ class ExperimentWorkflowTests(unittest.TestCase):
             self.assertTrue(self.report(rig)["homes"][0]["gc_guard"]["restored"])
             self.restored(rig)
 
+    def test_gc_guard_uses_the_idle_notifier_of_current_klipper(self):
+        with tempfile.TemporaryDirectory() as directory:
+            rig = ExperimentRig({"charts_directory": directory})
+            # Current Klipper has no _check_gc: its garbage_collection module
+            # collects from the reactor's idle notifier.
+            del rig.reactor._check_gc
+            collector = lambda eventtime, start_busy_time: True
+            rig.reactor._idle_callback = collector
+            rig.reactor.set_idle_notifier = lambda callback: setattr(rig.reactor, "_idle_callback", callback)
+            seen = []
+            def check_home(axis):
+                seen.append(rig.reactor._idle_callback(1., 0.))
+                self.assertFalse(gc.isenabled())
+            rig.on_home = check_home
+            was_enabled = gc.isenabled()
+            self.run_command(rig, SPEED=rig.owner.rails_by_axis["x"].info.speed)
+            self.assertTrue(seen)
+            self.assertEqual(seen, [False] * len(seen))
+            self.assertIs(rig.reactor._idle_callback, collector)
+            self.assertEqual(gc.isenabled(), was_enabled)
+            homes = self.report(rig)["homes"]
+            self.assertTrue(all(home["gc_guard"]["restored"] for home in homes))
+            self.assertEqual({home["gc_guard"]["reactor_gc_interface"] for home in homes}, {"idle_notifier"})
+            self.restored(rig)
+
     def test_export_failure_preserves_restored_runtime_and_error(self):
         with tempfile.TemporaryDirectory() as directory:
             rig = ExperimentRig({"charts_directory": directory})

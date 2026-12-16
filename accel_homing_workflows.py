@@ -30,7 +30,8 @@ import urllib.parse
 import uuid
 
 if __package__:
-    from .accel_homing_backends import _ah_compat_sibling_module, GENTLE_MAX_SPEED, GENTLE_MAX_ACCEL
+    from .accel_homing_backends import (_ah_compat_sibling_module, GENTLE_MAX_SPEED, GENTLE_MAX_ACCEL,
+                                        load_stop_module)
     from .accel_homing_charts import (_accuracy_statistics as accuracy_statistics,
                                       PNGRenderer, default_dependency_directory, preflight_renderer,
                                       validate_accuracy, write_accuracy, write_capture, write_noise,
@@ -39,7 +40,8 @@ if __package__:
                                       publish_captures, prepare_noise, publish_noise,
                                       write_axis_mapping_failure)
 else:  # Standalone offline analysis; do not mask package dependency errors.
-    from accel_homing_backends import _ah_compat_sibling_module, GENTLE_MAX_SPEED, GENTLE_MAX_ACCEL
+    from accel_homing_backends import (_ah_compat_sibling_module, GENTLE_MAX_SPEED, GENTLE_MAX_ACCEL,
+                                       load_stop_module)
     from accel_homing_charts import (_accuracy_statistics as accuracy_statistics,
                                      PNGRenderer, default_dependency_directory, preflight_renderer,
                                      validate_accuracy, write_accuracy, write_capture, write_noise,
@@ -122,6 +124,7 @@ NOISE_DURATION = 1.0
 
 _TROUBLESHOOT_MODULE = None
 _EXPERIMENT_MODULE = None
+_STOP_MODULE = None
 
 
 def cruise_threshold_floor(peak):
@@ -140,6 +143,14 @@ class _HomingCurrentAxis(str):
     """
     def __index__(self):
         return AXES[self]
+
+
+def _stop_module():
+    """The stop-path helpers, loaded once (also behind older extras symlinks)."""
+    global _STOP_MODULE
+    if _STOP_MODULE is None:
+        _STOP_MODULE = load_stop_module()
+    return _STOP_MODULE
 
 
 def _load_experiment_module():
@@ -1466,13 +1477,18 @@ class AccelHomingWorkflows:
                     and self.home_axis == axis and session.get("axis") == axis)
 
     def _experimental_gc_preflight(self):
-        # Kalico/Klipper's explicit idle collection is independent of
-        # gc.isenabled(). Only accept the known boolean gate interface.
-        if (type(getattr(self.reactor, "_check_gc", None)) is not bool
-                or not callable(getattr(self.reactor, "_check_timers", None))
-                or not callable(getattr(self.reactor, "get_gc_stats", None))):
-            raise self._error("GC_GUARD=1 requires the supported reactor _check_gc boolean "
-                              "interface; no motion requested. GC_GUARD=0 runs without suppression")
+        # The reactor's explicit idle collection is independent of
+        # gc.isenabled(). Accept only the known ways to suspend it: the
+        # boolean gate of Kalico and older Klipper, or the idle notifier
+        # current Klipper collects from.
+        interface = _stop_module().gc_interface(self.reactor)
+        if interface is None or (interface == "check_gc" and (
+                not callable(getattr(self.reactor, "_check_timers", None))
+                or not callable(getattr(self.reactor, "get_gc_stats", None)))):
+            raise self._error("GC_GUARD=1 requires a reactor whose idle collection can be suspended"
+                              " (a _check_gc boolean or an idle notifier); no motion requested."
+                              " GC_GUARD=0 runs without suppression")
+        return interface
 
     @contextlib.contextmanager
     def _experimental_gc_scope(self, session):
@@ -1480,7 +1496,7 @@ class AccelHomingWorkflows:
         if not experiment or not experiment["gc_guard_requested"]:
             yield
             return
-        self._experimental_gc_preflight()
+        interface = self._experimental_gc_preflight()
         # Collect before native homing, while stationary; never collect during
         # a failed home or on scope exit when motion state may be uncertain.
         self.owner.toolhead.wait_moves()
@@ -1488,9 +1504,13 @@ class AccelHomingWorkflows:
         queued, estimated, empty = self.owner.toolhead.check_busy(self.reactor.monotonic())
         if not empty or queued > estimated + .1:
             raise self._error("GC preparation requires a stationary toolhead")
-        enabled, check_gc = gc.isenabled(), self.reactor._check_gc
+        reactor = self.reactor
+        enabled, check_gc = gc.isenabled(), getattr(reactor, "_check_gc", None)
+        notifier = getattr(reactor, "_idle_callback", None)
+        hold = _stop_module().GcHold(reactor)
         recorder = session.get("troubleshoot_recorder")
         evidence = {"requested": True, "scope": "native selected-axis home and wait_moves",
+                    "reactor_gc_interface": interface,
                     "python_enabled_before": enabled, "reactor_check_gc_before": check_gc,
                     "stationary_collection": False, "restored": False,
                     "guarantee": "Python automatic and known reactor GC only; other explicit collection is not intercepted"}
@@ -1500,20 +1520,17 @@ class AccelHomingWorkflows:
             gc.collect()
             evidence["stationary_collection"] = True
             self._check_running(session)
-            gc.disable()
-            self.reactor._check_gc = False
+            hold.hold()
             evidence.update(python_enabled_during=gc.isenabled(),
-                            reactor_check_gc_during=self.reactor._check_gc)
+                            reactor_check_gc_during=getattr(reactor, "_check_gc", None))
             yield
         finally:
-            self.reactor._check_gc = check_gc
-            if enabled:
-                gc.enable()
-            else:
-                gc.disable()
+            hold.release()
             evidence.update(python_enabled_after=gc.isenabled(),
-                            reactor_check_gc_after=self.reactor._check_gc,
-                            restored=(gc.isenabled() == enabled and self.reactor._check_gc == check_gc))
+                            reactor_check_gc_after=getattr(reactor, "_check_gc", None),
+                            restored=(gc.isenabled() == enabled
+                                      and getattr(reactor, "_check_gc", None) == check_gc
+                                      and getattr(reactor, "_idle_callback", None) == notifier))
 
     def _calibration_grid(self, gcmd, session=None):
         defaults = session or {"start_threshold_g": self.start_threshold,

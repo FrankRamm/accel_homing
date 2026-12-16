@@ -51,7 +51,7 @@ measurement or separate fan/temperature/load adjustment is required for this run
 | `MODE` | `LIVE` | `COMPARE` pairs normal/shorter delivery using the calibrated mapped detector or the historical RAW XYZ path. `SHADOW` and `LIVE` require XYZ calibration context. |
 | `SAMPLES` | `10` | In COMPARE, number of pairs. Mapped `SAMPLES=2` performs exactly four homes; the default performs 20. Historical XYZ paths additionally collect discovery plus ten references. Range 2–40. |
 | `CENTERED` | Required `1` | Operator confirms the preparation above. |
-| `GC_GUARD` | `1` | Suppress automatic and supported reactor GC during each native home. `0` leaves the existing collection policy unchanged. Unsupported guarded reactors reject before movement. |
+| `GC_GUARD` | `1` | Suppress automatic and supported reactor GC during each native home. `0` leaves the existing collection policy unchanged. Supported: the `_check_gc` gate of Kalico and older Klipper, and the idle notifier current Klipper collects from. Other reactors reject before movement. |
 | `MAX_SAMPLE_AGE` | `0.040` | Oldest eligible sample limit at detector processing, in seconds (0.001–0.5). Mapped COMPARE enforces it during every home and verifies the retained age envelope before automatic return. The historical XYZ comparison uses it for shadow qualification and retains its original RAW freshness policy. |
 
 ## Mapped-axis delivery comparison
@@ -207,7 +207,10 @@ unchanged.
 
 The scoped memory-collection guard suppresses automatic collection and the
 supported reactor's explicit collection check during each native home. Original
-GC/reactor state is restored even when the home fails. Both phases use the same
+GC/reactor state is restored even when the home fails. Each home's `gc_guard`
+record names the interface in `reactor_gc_interface`; the `reactor_check_gc_*`
+fields are null with an idle notifier. Experiment homes do not use the
+ordinary [stall guard](../guide/configuration.md#stall-guard). Both phases use the same
 selected guard policy, so the comparison does not isolate the effect of GC.
 Existing diagnostic runs can provide context, but a separate controlled test
 is necessary to attribute changes to GC alone.

@@ -8,14 +8,103 @@ helpers here only shorten or bound the time between a contact and the stop
 request, and switch themselves off when they disagree with that detector.
 """
 
+import gc
 import logging
+import sys
 
 GRAVITY = 9806.65
+SWITCH_INTERVAL = 0.0005    # s; CPython's default 5 ms can hold the serial reader back that long
+GC_DUE = 700                # gen-0 allocations after which Klipper's reactor collects when idle
 RAW_MESSAGE = "sensor_bulk_data"
 ARM_MARGIN = 0.001          # s after arm before a raw sample may request a stop
 CONFIRM_TIMEOUT = 0.100     # s the validated detector gets to reach a raw stop
 LATE_TOLERANCE = 0.010      # s a raw decision may come after the validated onset
 SHADOW, LIVE = "shadow", "live"
+
+
+def gc_interface(reactor):
+    """How this reactor's idle garbage collection can be suspended, or None."""
+    if type(getattr(reactor, "_check_gc", None)) is bool:
+        return "check_gc"           # Kalico, and Klipper before its garbage_collection module
+    if callable(getattr(reactor, "set_idle_notifier", None)) and hasattr(reactor, "_idle_callback"):
+        return "idle_notifier"      # current Klipper collects from its idle notifier
+    return None
+
+
+class GcHold:
+    """Suspends Python's automatic and the reactor's idle garbage collection."""
+
+    def __init__(self, reactor):
+        self.reactor = reactor
+        self.saved = None
+
+    def _idle(self, eventtime, start_busy_time):
+        return False
+
+    def hold(self):
+        if self.saved is not None:
+            return
+        reactor, interface = self.reactor, gc_interface(self.reactor)
+        saved = {"interface": interface, "python": gc.isenabled(), "reactor": None}
+        if interface == "check_gc":
+            saved["reactor"], reactor._check_gc = reactor._check_gc, False
+        elif interface == "idle_notifier":
+            saved["reactor"] = reactor._idle_callback
+            reactor.set_idle_notifier(self._idle)
+        gc.disable()
+        self.saved = saved
+
+    def release(self):
+        saved, self.saved = self.saved, None
+        if saved is None:
+            return
+        reactor = self.reactor
+        if saved["interface"] == "check_gc":
+            reactor._check_gc = saved["reactor"]
+        elif saved["interface"] == "idle_notifier" and reactor._idle_callback == self._idle:
+            # Leave a notifier alone that someone else set in the meantime.
+            reactor.set_idle_notifier(saved["reactor"])
+        if saved["python"]:
+            gc.enable()
+
+
+class StallGuard:
+    """Keeps Python's own pauses out of a homing reference and its armed move.
+
+    A full garbage collection stops every Python thread while it runs: tens
+    of milliseconds on a small host. With CPython's default switch interval
+    the serial reader thread can also wait 5 ms for a busy main thread. At
+    100 mm/s every millisecond is 0.1 mm of pushing into the stop.
+    """
+
+    def __init__(self, reactor, enabled=True):
+        self.reactor, self.enabled = reactor, enabled
+        self.hold = GcHold(reactor)
+        self.switch_interval = None     # the interval to restore while the guard is active
+
+    def enter(self):
+        """Reactor thread, toolhead stationary."""
+        if not self.enabled or self.switch_interval is not None:
+            return
+        counts = gc.get_count()
+        if counts[0] >= GC_DUE:
+            # Run the collection that is due now, while nothing moves.
+            gc.collect(0 if counts[1] < 10 else 1 if counts[2] < 10 else 2)
+        self.hold.hold()
+        self.switch_interval = sys.getswitchinterval()
+        if self.switch_interval > SWITCH_INTERVAL:
+            sys.setswitchinterval(SWITCH_INTERVAL)
+
+    def exit(self, *args):
+        interval, self.switch_interval = self.switch_interval, None
+        if interval is None:
+            return
+        sys.setswitchinterval(interval)
+        self.hold.release()
+
+    def get_status(self):
+        return {"enabled": self.enabled, "active": self.switch_interval is not None,
+                "gc_interface": gc_interface(self.reactor), "switch_interval_s": SWITCH_INTERVAL}
 
 
 class _ConvertView:

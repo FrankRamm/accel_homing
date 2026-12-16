@@ -29,11 +29,13 @@ import mcu
 if __package__:
     from .accel_homing_backends import (ConfiguredAccelBackend, motion_proof_window,
                                         motion_startup_timeout, select_sensor,
-                                        _ah_compat_sibling_module, load_filter_module)
+                                        _ah_compat_sibling_module, load_filter_module,
+                                        load_stop_module)
 else:  # Standalone offline replay harness; preserve package import failures.
     from accel_homing_backends import (ConfiguredAccelBackend, motion_proof_window,
                                        motion_startup_timeout, select_sensor,
-                                       _ah_compat_sibling_module, load_filter_module)
+                                       _ah_compat_sibling_module, load_filter_module,
+                                       load_stop_module)
 
 _axes_module = _ah_compat_sibling_module("accel_homing_axes", __package__, __file__)
 validate_axis_mapping = _axes_module.validate_axis_mapping
@@ -44,6 +46,7 @@ _filter = load_filter_module()
 CausalNotch, DISABLED = _filter.CausalNotch, _filter.DISABLED
 coefficients, profile, replay, same_rate = _filter.coefficients, _filter.profile, _filter.replay, _filter.same_rate
 RATE_TOLERANCE = _filter.RATE_TOLERANCE
+_stop = load_stop_module()
 
 SAMPLE = struct.Struct("<hhh")
 CLIPPED = 0x7FFF
@@ -795,6 +798,9 @@ class BeaconAccelHoming:
         self.owned_sensor_clients = collections.deque(maxlen=8)
         self.watchdog = self.reactor.register_timer(self._watchdog)
         self.idle_timer = self.reactor.register_timer(self._idle_check)
+        # Absent means on; the option only exists to switch the guard off.
+        self.stall_guard = _stop.StallGuard(
+            self.reactor, config.get("stall_guard", None) is None or config.getboolean("stall_guard"))
 
         self.printer.lookup_object("pins").register_chip("beacon_accel", self)
         self.printer.lookup_object("pins").register_chip("accel_homing", self)
@@ -807,6 +813,7 @@ class BeaconAccelHoming:
         self.printer.register_event_handler("klippy:shutdown", self._end_session)
         for event in ("stepper_enable:motor_off", "klippy:shutdown", "klippy:disconnect"):
             self.printer.register_event_handler(event, self._cancel_pending_operations)
+        self.printer.register_event_handler("klippy:disconnect", self.stall_guard.exit)
         gcode = self.printer.lookup_object("gcode")
         gcode.register_command("BEACON_ACCEL_HOMING_STATUS", self.cmd_STATUS,
                                desc="Report the last Beacon accelerometer homing results")
@@ -1715,6 +1722,7 @@ class BeaconAccelHoming:
             self.preparation = None
         self.preparing = False
         self.session_axes = {}
+        self.stall_guard.exit()
         self.reactor.update_timer(self.idle_timer, self.reactor.NEVER)
         state = self.beta_capture
         keep_tail = (beta_tail and state is not None and not state.get("cancelled")
@@ -1967,9 +1975,15 @@ class BeaconAccelHoming:
             self.toolhead.wait_moves()
             if not self.homing_active or self.session_axes is not session_axes:
                 raise self.printer.command_error("accel_homing: homing preparation cancelled")
+            axis = next(iter(self.session_axes))
+            # The toolhead stands still: collect garbage now if it is due, and
+            # hold collection until this move is disarmed. EXPERIMENT applies
+            # its own GC_GUARD choice to its homes.
+            experiment = getattr(self.workflows, "_experimental_home", None)
+            if experiment is None or not experiment(axis):
+                self.stall_guard.enter()
             started = self.reactor.monotonic()
             cutoff = self.main_mcu.estimated_print_time(started)
-            axis = next(iter(self.session_axes))
             count_g = self.session_scale["scale"] / 1000.0
             selected = (self._detection_mapping(axis)
                         if getattr(self.workflows, "gentle_homing", False) else None)
@@ -2580,6 +2594,7 @@ class BeaconAccelHoming:
             if attempt is not None:
                 attempt.done = True
         self.reactor.update_timer(self.watchdog, self.reactor.NEVER)
+        self.stall_guard.exit()
         self.last_activity = self.reactor.monotonic()
         if attempt is not None:
             if attempt.reason is None and getattr(self, "contact_timing_observer", None) is not None:
@@ -5043,6 +5058,7 @@ class BeaconAccelHoming:
             "confirm_dist": dict(self.confirm_dist),
             "cruise_suspended": sorted(self.cruise_suspended),
             "fast_stop": None if self.backend is None else self.backend.raw_stop.get_status(),
+            "stall_guard": self.stall_guard.get_status(),
             "homing": self.homing_active,
             "baseline": (None if self.baseline_status is None else
                          {key: dict(value) if isinstance(value, dict) else value
@@ -5100,6 +5116,13 @@ class BeaconAccelHoming:
                 "%s %s" % (axis.upper(), self.backend.raw_stop.describe(axis)) for axis in sorted(AXES))
                 + " (the stop request is sent as raw sensor blocks arrive; the batch detector"
                   " still decides the home)")
+        guard = self.stall_guard.get_status()
+        gcmd.respond_info("accel_homing: stall guard %s" % (
+            "off" if not guard["enabled"] else
+            "on (garbage collection is held from the resting reading until the move is disarmed%s;"
+            " threads switch every %.1f ms meanwhile)"
+            % ("" if guard["gc_interface"] else ", Python's automatic collection only",
+               guard["switch_interval_s"] * 1000.0)))
         gcmd.respond_info("accel_homing: baseline policy: legacy ordinary homing requires quiet XYZ;"
                           " mapped-axis calibration and saved models require a post-settle"
                           " %.2f ms / %d sample reference without a quiet-range limit;"
