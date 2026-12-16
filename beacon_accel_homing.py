@@ -237,6 +237,17 @@ def clock_after(clock, reference):
     return ((clock - reference) & 0xFFFFFFFF) < 0x80000000
 
 
+def crossing_fraction(before, level, limit):
+    """How far before a sample, in sample periods, a reading rose through the limit.
+
+    Linear between the sample before it, which was not over the limit, and
+    this one. 0 when that sample is unknown or was over the limit itself.
+    """
+    if before is None or not before <= limit < level:
+        return 0.0
+    return (level - limit) / (level - before)
+
+
 def axis_values(data, index):
     """Raw samples of one sensor axis of a Beacon batch, without a Python loop."""
     if isinstance(data, tuple):
@@ -556,6 +567,8 @@ class Attempt:
         self.onset_batch = None
         self.onset_sample = None    # original captured packet and selected sample
         self.onset_raw = 0.0
+        self.onset_fraction = 0.0   # sample periods before that sample at which the limit was crossed
+        self.last_level2 = None     # squared detector reading of the newest quiet sample
         self.impact_peak = 0.0
         self.impact_until = None
         self.record = None
@@ -695,6 +708,10 @@ class BeaconAccelHoming:
         shared_confirm = config.getfloat("confirm_dist", 10.0, minval=0.0)
         self.confirm_dist = {a: config.getfloat("%s_confirm_dist" % a, shared_confirm,
                                                 minval=0.0) for a in AXES}
+        # Take the trigger position where the reading crossed the threshold
+        # between two samples, instead of at the first sample over it.
+        self.trigger_interpolation = (config.get("trigger_interpolation", None) is None
+                                      or config.getboolean("trigger_interpolation"))
         # Largest commanded travel in mm without fresh accelerometer data; 0 is off.
         shared_push = config.getfloat("max_push", 0.0, minval=0.0)
         self.max_push = {a: config.getfloat("%s_max_push" % a, shared_push, minval=0.0)
@@ -2697,7 +2714,7 @@ class BeaconAccelHoming:
             return attempt.arm_time
         if attempt.onset_batch is None:
             return 0.0
-        return self.onset_time(attempt)
+        return max(attempt.arm_time, self.onset_time(attempt) - self.onset_lead(attempt))
 
     def _commanded_speed(self, attempt, print_time, window=COMMAND_WINDOW):
         """Stepper speed along the move at a print time, from the step history."""
@@ -3723,6 +3740,8 @@ class BeaconAccelHoming:
         peak = 0.0
         previous = tuple(attempt.last_samples)
         mapped = attempt.axis_mapping is not None
+        before2 = (attempt.last_level2 if self._follows_last_batch(attempt, params["start_clock"])
+                   else None)
         for position in range(count):
             xyz = tuple(raw[3 * position:3 * position + 3])
             changed = (xyz[attempt.index] != previous[attempt.index]
@@ -3756,6 +3775,9 @@ class BeaconAccelHoming:
                 attempt.onset_sample = (source_params["start_clock"], source_params["delta_clock"],
                                         position + source_skip, sample_count(source_params["data"]))
                 attempt.onset_raw = math.sqrt(level2)
+                if self.trigger_interpolation and before2 is not None:
+                    attempt.onset_fraction = crossing_fraction(
+                        math.sqrt(before2), attempt.onset_raw, attempt.limit_raw)
                 interval = params["delta_clock"] / max(1, count - 1)
                 onset_clock = params["start_clock"] + int(round(position * interval))
                 attempt.impact_until = (onset_clock + self.impact_window) & 0xFFFFFFFF
@@ -3767,6 +3789,8 @@ class BeaconAccelHoming:
                 self._track_impact(attempt, params, raw, count, vector_start=position + 1)
                 return
             peak = max(peak, math.sqrt(level2))
+            before2 = level2
+        attempt.last_level2 = before2
         # Noise peaks count one batch late, as on the scalar path, so the rise
         # right before an impact is not noise. Calibration sizes the saved
         # threshold from this reading.
@@ -3794,6 +3818,11 @@ class BeaconAccelHoming:
             return
         start_clock = params["start_clock"]
         attempt.onset_batch = (start_clock, params["delta_clock"], position, count)
+        if self.trigger_interpolation:
+            before = (abs(values[position - 1] - base) if position else
+                      abs(attempt.last_samples[attempt.index] - base)
+                      if self._follows_last_batch(attempt, start_clock) else None)
+            attempt.onset_fraction = crossing_fraction(before, abs(value), attempt.limit_raw)
         # Constant-size sample identity only; conversion and capture inspection
         # remain after the trigger. Arm trimming must refer to the original
         # packet retained by _inspect's finally block, including its last row.
@@ -3881,6 +3910,30 @@ class BeaconAccelHoming:
         start = self.clock_to_time(start_clock)
         end = self.clock_to_time(start_clock + delta_clock)
         return start + (end - start) * position / max(count - 1, 1)
+
+    def onset_lead(self, attempt):
+        """Seconds before the onset sample at which the reading crossed the threshold.
+
+        The onset sample is the first one over the threshold, so the crossing
+        lies up to one sample period before it. The position of the home is
+        taken there; every record and capture keeps the sample itself.
+        """
+        fraction = getattr(attempt, "onset_fraction", 0.0)
+        if not fraction or getattr(attempt, "experimental", None) is not None:
+            return 0.0
+        start_clock, delta_clock, position, count = attempt.onset_batch
+        period = ((self.clock_to_time(start_clock + delta_clock) - self.clock_to_time(start_clock))
+                  / (count - 1) if count > 1 else attempt.sample_dt)
+        if not math.isfinite(period) or period <= 0.0:
+            return 0.0
+        return min(max(fraction, 0.0), 1.0) * period
+
+    def _follows_last_batch(self, attempt, start_clock):
+        """Whether this batch starts one sample after the newest quiet one ended."""
+        if attempt.last_end_clock is None or attempt.sample_dt <= 0.0:
+            return False
+        step = (start_clock - attempt.last_end_clock) & 0xFFFFFFFF
+        return 0 < step <= 1.5 * attempt.sample_dt * self.beacon_freq
 
     def _velocity(self, attempt):
         """Speed along the homing axis before the impact, integrated from the
@@ -5018,6 +5071,7 @@ class BeaconAccelHoming:
             "arm_time_s": attempt.arm_time,
             "onset_time_s": recorded_onset,
             "onset_sample": attempt.onset_sample,
+            "trigger_lead_ms": round(self.onset_lead(attempt) * 1000.0, 4) if onset else None,
             "start_position_mm": attempt.start_position,
             "expected_travel_mm": attempt.expected_travel,
             "axis_was_homed": self.start_homed,

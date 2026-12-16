@@ -446,6 +446,32 @@ left when it was renewed. Lower the value while a few milliseconds remain.
 `ACCEL_HOMING_STATUS` shows `push limit X ..., Y ...`. Only simulated so far:
 try it supervised, like any change to homing.
 
+## Trigger position between samples (dev)
+
+The detector stops the move at the first sample over the threshold. The
+reading crossed the threshold somewhere in the sample period before that
+sample: up to 0.3 ms at 3200 Hz and 0.6 ms at 1600 Hz, which is 0.03 and
+0.06 mm at 100 mm/s, and different on every home.
+
+With `trigger_interpolation` the position of the home is taken where a
+straight line from the sample before to that sample crosses the threshold.
+Nothing else changes: the stop request, the recorded onset sample,
+`onset_time_s` and captures keep the sample itself. `travel_mm` follows the
+position.
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `trigger_interpolation` | `True` | Take the home position at the threshold crossing between two samples. `False` takes it at the first sample over the threshold. |
+
+- The position moves by at most one sample period of travel, towards the
+  start of the move. `trigger_lead_ms` of each home shows by how much.
+- It stays at the sample when no usable sample comes before it: the first
+  sample after the start of the move, missing samples, or a threshold that
+  changed between the two (cruise threshold).
+- ACCEL_HOMING_EXPERIMENT profiles keep their own decision time.
+
+Only simulated so far, like the options under [Stop delay](#stop-delay-dev).
+
 ## Experimental notch filter (dev)
 
 This optional filter removes one vibration frequency from the sensor signal. It is part of the test version. It is optional.

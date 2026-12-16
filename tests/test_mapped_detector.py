@@ -84,8 +84,12 @@ class MappedDetectorTests(unittest.TestCase):
                 self.assertAlmostEqual(attempt.impact_peak * attempt.count_g, 1.25)
                 obj.disarm()
                 self.assertEqual(attempt.record["impact_metric"], "mapped_axis")
+                # From .25 g to 1.25 g through the threshold between two samples.
+                self.assertAlmostEqual(attempt.onset_fraction,
+                                       (1.25 - attempt.limit_raw * attempt.count_g) / 1.0)
                 with mock.patch.object(obj, "_motion_state", side_effect=AssertionError("old motion proof")):
-                    self.assertEqual(obj.trigger_time(attempt), obj.onset_time(attempt))
+                    self.assertEqual(obj.trigger_time(attempt),
+                                     obj.onset_time(attempt) - obj.onset_lead(attempt))
 
     def test_batch_before_the_trigger_is_not_noise(self):
         # Calibration sizes the saved threshold from noise_g, so the rise of the

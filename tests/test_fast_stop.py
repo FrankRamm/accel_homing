@@ -386,7 +386,8 @@ class FastStopTest(unittest.TestCase):
         endstop._dispatch.stop.return_value = HIT
         trigger_time = endstop.home_wait(0.0)
         self.assertEqual(len(pauses), 3)
-        self.assertAlmostEqual(trigger_time, obj.onset_time(attempt))
+        self.assertAlmostEqual(trigger_time, obj.onset_time(attempt) - obj.onset_lead(attempt))
+        self.assertGreater(trigger_time, obj.onset_time(attempt) - 1.0 / RATE)
         self.assertEqual(log.messages, [[HIT]])
 
     def test_shadow_disagreements_switch_the_axis_off_without_failing_the_home(self):

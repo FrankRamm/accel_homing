@@ -280,6 +280,24 @@ The limit is about fresh data. A home that starts pressed against the stop,
 or a threshold the contact does not reach, keeps receiving quiet data and is
 left to the checks that already cover those cases.
 
+## Trigger position between samples
+
+`_onset` and `_inspect_vector` find the first sample whose reading is over
+the limit. With `trigger_interpolation` they also keep `onset_fraction`: with
+`before` the reading of the sample before it and `level` the reading of this
+one, `(level - limit) / (level - before)` sample periods, when `before <=
+limit < level`. The sample before is the previous one of the batch, or the
+last one of the previous armed batch if this batch starts within 1.5 sample
+periods of its end. Without one, or with `before` over the limit (the limit
+dropped to the cruise threshold in between), the fraction is 0. The mapped
+detector uses its own readings, after the notch filter when one is active.
+
+`trigger_time`, which Klipper takes the stepper positions from, returns the
+onset sample time minus that fraction of the batch's sample period, never
+before the start of the move. `onset_time`, `onset_sample`, `onset_time_s`
+and everything derived from them stay at the sample; `trigger_lead_ms` is
+the difference. An experimental profile returns its decision time unchanged.
+
 ## Calibration qualification and saving
 
 Current simple calibration uses the selected sensor's explicit map, or learns
