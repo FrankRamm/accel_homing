@@ -287,6 +287,11 @@ def sample_slice(data, count):
     return data[:count * (3 if isinstance(data, tuple) else 6)]
 
 
+def flat_values(data):
+    """The x, y, z values of a batch as one flat tuple; batch drivers deliver that already."""
+    return data if isinstance(data, tuple) else tuple(v for row in SAMPLE.iter_unpack(data) for v in row)
+
+
 def decode_clips(raw, previous, clips):
     """Beacon sends a clip in either direction as 0x7FFF. As in beacon_klipper,
     a clip takes the sign of the sample before it on the same axis."""
@@ -744,11 +749,9 @@ class BeaconAccelHoming:
                                                 minval=0.0) for a in AXES}
         # Take the trigger position where the reading crossed the threshold
         # between two samples, instead of at the first sample over it.
-        self.trigger_interpolation = (config.get("trigger_interpolation", None) is None
-                                      or config.getboolean("trigger_interpolation"))
+        self.trigger_interpolation = _stop.flag(config, "trigger_interpolation", True)
         # Let patched accelerometer firmware stop the move itself; off unless set.
-        self.mcu_trigger_enabled = (config.get("mcu_trigger", None) is not None
-                                    and config.getboolean("mcu_trigger"))
+        self.mcu_trigger_enabled = _stop.flag(config, "mcu_trigger", False)
         # Largest commanded travel in mm without fresh accelerometer data; 0 is off.
         shared_push = config.getfloat("max_push", 0.0, minval=0.0)
         self.max_push = {a: config.getfloat("%s_max_push" % a, shared_push, minval=0.0)
@@ -876,9 +879,7 @@ class BeaconAccelHoming:
         self.owned_sensor_clients = collections.deque(maxlen=8)
         self.watchdog = self.reactor.register_timer(self._watchdog)
         self.idle_timer = self.reactor.register_timer(self._idle_check)
-        # Absent means on; the option only exists to switch the guard off.
-        self.stall_guard = _stop.StallGuard(
-            self.reactor, config.get("stall_guard", None) is None or config.getboolean("stall_guard"))
+        self.stall_guard = _stop.StallGuard(self.reactor, _stop.flag(config, "stall_guard", True))
 
         self.printer.lookup_object("pins").register_chip("beacon_accel", self)
         self.printer.lookup_object("pins").register_chip("accel_homing", self)
@@ -3134,7 +3135,7 @@ class BeaconAccelHoming:
             self.backend.raw_stop.await_validation(attempt)
             self.mcu_trigger.await_validation(attempt)
 
-    def fail_unconfirmed_stop(self, attempt, reason="raw_stop_unconfirmed"):
+    def fail_unconfirmed_stop(self, attempt, reason):
         self._fire(attempt, reason, mcu.MCU_trsync.REASON_HOST_REQUEST)
 
     def _troubleshoot_now(self):
@@ -3420,9 +3421,7 @@ class BeaconAccelHoming:
             if self.capture_batches is not None:
                 self._capture_batch(params)
             if native_owned:
-                data = params["data"]
-                raw = (data if isinstance(data, tuple) else
-                       tuple(v for row in SAMPLE.iter_unpack(data) for v in row))
+                raw = flat_values(params["data"])
                 if raw:
                     try:
                         decoded = (decode_native_values(raw, *self._native_decode_context(params))
@@ -3672,10 +3671,8 @@ class BeaconAccelHoming:
             self._fire(attempt, "invalid_data", mcu.MCU_trsync.REASON_HOST_REQUEST)
             return
         if self.backend is None and CLIPPED in raw:
-            original = source_params["data"]
-            original = (original if isinstance(original, tuple) else
-                        tuple(v for row in SAMPLE.iter_unpack(original) for v in row))
-            decoded = decode_native_values(original, *self._native_decode_context(source_params))
+            decoded = decode_native_values(flat_values(source_params["data"]),
+                                           *self._native_decode_context(source_params))
             raw = decoded[source_skip * 3:source_skip * 3 + count * 3]
             if source_skip:
                 params["_native_decode_previous"] = tuple(decoded[source_skip * 3 - 3:source_skip * 3])
@@ -3765,10 +3762,7 @@ class BeaconAccelHoming:
                         attempt.auto_direction = 1
                 elif abs(speed) >= AUTO_DIRECTION_SPEED:
                     attempt.auto_direction = -1 if speed > 0 else 1
-            original = params["data"]
-            original = (original if isinstance(original, tuple) else
-                        tuple(v for row in SAMPLE.iter_unpack(original) for v in row))
-            self._observe_response(attempt, params, original, count)
+            self._observe_response(attempt, params, flat_values(params["data"]), count)
             return
         self._onset(attempt, params, values, count, source_params, source_skip)
 
@@ -3845,10 +3839,7 @@ class BeaconAccelHoming:
         attempt.last_end_clock = params["start_clock"] + params["delta_clock"]
         attempt.proof_sample_time = start + (count - 1) * interval
         attempt.last_samples = [previous_x, previous_y, previous_z]
-        original = params["data"]
-        original = (original if isinstance(original, tuple) else
-                    tuple(v for row in SAMPLE.iter_unpack(original) for v in row))
-        self._observe_response(attempt, params, original, count)
+        self._observe_response(attempt, params, flat_values(params["data"]), count)
 
     def _inspect_vector(self, attempt, params, raw, count, source_params, source_skip):
         """First mapped-component crossing; explicit legacy modes use XYZ magnitude."""
@@ -3922,10 +3913,7 @@ class BeaconAccelHoming:
             attempt.cruise_queue.append((attempt.last_end_clock, peak))
         attempt.proof_sample_time = self.clock_to_time(attempt.last_end_clock)
         attempt.last_samples = list(previous)
-        original = params["data"]
-        original = (original if isinstance(original, tuple) else
-                    tuple(v for row in SAMPLE.iter_unpack(original) for v in row))
-        self._observe_response(attempt, params, original, count)
+        self._observe_response(attempt, params, flat_values(params["data"]), count)
 
     def _onset(self, attempt, params, values, count, source_params=None, source_skip=0):
         base, map_sign = attempt.baseline, attempt.map_sign
@@ -3961,8 +3949,7 @@ class BeaconAccelHoming:
             return
         original = params.get("data")
         if original is not None:
-            original = (original if isinstance(original, tuple) else
-                        tuple(v for row in SAMPLE.iter_unpack(sample_slice(original, count)) for v in row))
+            original = flat_values(sample_slice(original, count))
             self._observe_response(attempt, params, original, count)
             if self.backend is None and CLIPPED in original:
                 decoded = decode_native_values(original, *self._native_decode_context(params))
@@ -3996,15 +3983,11 @@ class BeaconAccelHoming:
             else:
                 peak = max(math.sqrt(sum((raw[n + axis] - attempt.bases[axis]) ** 2
                                          for axis in range(3))) for n in range(0, count * 3, 3))
-            if peak > attempt.impact_peak:
-                attempt.impact_peak = peak
-                if attempt.record is not None:
-                    attempt.record["impact_peak_g"] = round(peak * attempt.count_g, 2)
-            return
-        if values is None:
-            values = axis_values(sample_slice(data, count), attempt.index)
-        top, bottom = max(values), min(values)
-        peak = max(top - attempt.baseline, attempt.baseline - bottom)
+        else:
+            if values is None:
+                values = axis_values(sample_slice(data, count), attempt.index)
+            top, bottom = max(values), min(values)
+            peak = max(top - attempt.baseline, attempt.baseline - bottom)
         if peak > attempt.impact_peak:
             attempt.impact_peak = peak
             if attempt.record is not None:
@@ -4754,8 +4737,7 @@ class BeaconAccelHoming:
                     clips = native_clip_limits(clips) if clips is not None else None
                     if selected_index is None:
                         context = (seed, clips)
-                        raw = (data if isinstance(data, tuple) else
-                               tuple(v for row in SAMPLE.iter_unpack(data) for v in row))
+                        raw = flat_values(data)
                         try:
                             self.capture_decode_previous = tuple(decode_native_values(raw, seed, clips)[-3:])
                         except ValueError:

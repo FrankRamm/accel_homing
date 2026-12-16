@@ -229,9 +229,8 @@ class ConfiguredAccelBackend:
         if not hasattr(self.helper, self.interval_attr):
             raise config.error("accel_homing: %s cannot request a shorter reporting"
                                " interval; unsupported driver API" % self.name)
-        # Absent means on; the option only exists to switch the fast stop off.
-        fast_stop = config.get("fast_stop", None) is None or config.getboolean("fast_stop")
-        self.raw_stop = load_stop_module().RawStop(owner, self, fast_stop)
+        stop = load_stop_module()
+        self.raw_stop = stop.RawStop(owner, self, stop.flag(config, "fast_stop", True))
         self.active = False
         self.generation = 0
         self.saved_interval = self.applied_interval = None

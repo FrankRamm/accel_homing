@@ -6,7 +6,6 @@ detector stays the only judge of the home.
 """
 import pathlib
 import random
-import sys
 import types
 import unittest
 from unittest import mock
@@ -181,7 +180,7 @@ class ArmTest(unittest.TestCase):
         g = fast.SCALE
         sensor = Adxl(axes_map=[(1, -g), (0, g), (2, g)])       # the detector's X is the chip's -Y
         obj, sensor, endstop, main = make(sensor=sensor)
-        attempt = armed(obj, sensor, endstop)
+        armed(obj, sensor, endstop)
         oid, trsync_oid, axis, low, high, reason, clock = sensor.mcu.of("adxl345_home")[0]["args"]
         self.assertEqual((axis, low, high), (1, -2001, 2000))
 
@@ -293,7 +292,7 @@ class StopTest(unittest.TestCase):
     def test_host_that_stopped_first_is_counted_as_such(self):
         obj, sensor, endstop, main = make({"fast_stop": False})
         attempt = armed(obj, sensor, endstop)
-        onset = self.impact(obj, sensor)
+        self.impact(obj, sensor)
         self.fired(sensor, attempt.request_time + 0.004)
         obj.mcu_trigger.await_validation(attempt)
         obj.disarm()

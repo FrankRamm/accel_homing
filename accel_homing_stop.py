@@ -39,6 +39,23 @@ MCU_DISARM = 255            # axis number that disarms
 MCU_EARLY_TOLERANCE = 0.0005    # s an MCU stop may precede the batch onset sample (clock estimates)
 
 
+def flag(config, name, default):
+    """A boolean option that is usually absent."""
+    return default if config.get(name, None) is None else config.getboolean(name)
+
+
+def await_detector(owner, attempt, failure):
+    """Reactor thread: let the batch detector reach a stop that was requested before it."""
+    reactor = owner.reactor
+    deadline = reactor.monotonic() + CONFIRM_TIMEOUT
+    while not attempt.done:
+        now = reactor.monotonic()
+        if now >= deadline:
+            owner.fail_unconfirmed_stop(attempt, failure)
+            return
+        reactor.pause(now + 0.001)
+
+
 def gc_interface(reactor):
     """How this reactor's idle garbage collection can be suspended, or None."""
     if type(getattr(reactor, "_check_gc", None)) is bool:
@@ -370,16 +387,8 @@ class RawStop:
     def await_validation(self, attempt):
         """Reactor thread: let the validated detector reach a live raw stop."""
         state = getattr(attempt, "raw_stop", None)
-        if state is None or not state.requested:
-            return
-        reactor = self.owner.reactor
-        deadline = reactor.monotonic() + CONFIRM_TIMEOUT
-        while not attempt.done:
-            now = reactor.monotonic()
-            if now >= deadline:
-                self.owner.fail_unconfirmed_stop(attempt)
-                return
-            reactor.pause(now + 0.001)
+        if state is not None and state.requested:
+            await_detector(self.owner, attempt, "raw_stop_unconfirmed")
 
     def conclude(self, attempt, onset_time):
         """Reactor thread, after disarm: compare with the validated result."""
@@ -543,16 +552,8 @@ class McuTrigger:
         if state is None:
             return
         self._read(state)
-        if not state["fired"]:
-            return
-        reactor = self.owner.reactor
-        deadline = reactor.monotonic() + CONFIRM_TIMEOUT
-        while not attempt.done:
-            now = reactor.monotonic()
-            if now >= deadline:
-                self.owner.fail_unconfirmed_stop(attempt, "mcu_stop_unconfirmed")
-                return
-            reactor.pause(now + 0.001)
+        if state["fired"]:
+            await_detector(self.owner, attempt, "mcu_stop_unconfirmed")
 
     def release(self, attempt):
         """Reactor thread, after disarm."""
