@@ -91,7 +91,8 @@ def make_plan(selected, api, update_manager=True):
                 if pin and pin.lower().startswith(("accel_homing:", "beacon_accel:")):
                     if not PIN.fullmatch(pin) or section.name.lower() not in ("stepper_x", "stepper_y"):
                         _fail(api, "Unsupported plugin endstop in [%s], %s" % (section.name, path))
-                    graph.one(section.name)
+                    # A rail may be spread over several blocks, as toolboard
+                    # partial configs do; each block is cleaned where it is.
                     document.replacements[section.options["endstop_pin"][0][0]] = ""
                     manual.append(str(path) + " [" + section.name + "] endstop_pin")
         _remove_saved_models(document)

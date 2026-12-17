@@ -251,8 +251,14 @@ and restore a speed written by an earlier installer.
 Existing regular Python files at managed link paths are not overwritten.
 Recognized MISC module links are replaced automatically. Other
 source links require review and `--replace-existing-links`.
-Duplicate sections/options/includes, ambiguous instances and unsupported
-configuration structures fail with a reported conflict.
+An X or Y rail may be spread over several `[stepper_x]` or `[stepper_y]`
+blocks, as toolboard partial configs do with their endstop pin. The installer
+reads them as Klipper merges them, a later value replacing an earlier one,
+and changes each setting in the block whose value is in use. A setting it
+comments out is commented out in every block. Its output names the files.
+Other duplicate sections, the same option twice in one block, duplicate
+includes, ambiguous instances and unsupported configuration structures fail
+with a reported conflict.
 
 The installer checks a real PNG render using the selected Klipper interpreter.
 It reuses a working plotting stack or prepares binary wheels in the checkout's
