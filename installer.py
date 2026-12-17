@@ -313,6 +313,10 @@ class Section:
             index = self.options[name.lower()][0][0]
             self.document.replacements[index] = "# " + self.document.lines[index].lstrip()
 
+    def effective(self, name):
+        """The block whose value of this option is in use: this one, if it has it."""
+        return self if self.get(name) is not None else None
+
     def generic_name(self):
         if self.name.lower() != "beacon_accel_homing":
             return
@@ -330,6 +334,45 @@ class Section:
             + match.group(4).replace("beacon_accel:" + axis, "accel_homing:" + axis, 1)
             + line[match.end(4):])
         return True
+
+
+class SplitSection:
+    """One section whose options are spread over several [name] blocks.
+
+    Toolboard partial configs do that to a rail: a second [stepper_x] holds
+    only its endstop_pin. Klipper reads the blocks in include order and a
+    later value of an option replaces an earlier one, so an option is read
+    and changed in the last block that has it.
+    """
+
+    def __init__(self, sections):
+        self.sections = list(sections)      # in the order Klipper reads them
+        self.name = self.sections[0].name
+
+    def effective(self, name):
+        found = [section for section in self.sections if section.get(name) is not None]
+        return found[-1] if found else None
+
+    def get(self, name, default=None):
+        section = self.effective(name)
+        return default if section is None else section.get(name)
+
+    def replace(self, name, value):
+        # An option no block has goes to the block that defines the rail.
+        (self.effective(name) or self.effective("step_pin") or self.sections[-1]).replace(name, value)
+
+    def disable(self, name):
+        # In every block: an earlier value would take over from a later one that is commented out.
+        for section in self.sections:
+            section.disable(name)
+
+    def generic_pin(self, axis):
+        section = self.effective("endstop_pin")
+        return bool(section is not None and section.generic_pin(axis))
+
+    def places(self):
+        return ", ".join("%s line %d" % (section.document.path, section.start + 1)
+                         for section in self.sections)
 
 
 class ConfigDocument:
@@ -401,6 +444,11 @@ class ConfigGraph:
         if len(sections) != 1:
             raise InstallError("Expected exactly one [%s], found %d. Resolve duplicate/missing sections." % (name, len(sections)))
         return sections[0]
+
+    def rail(self, axis, required=True):
+        """[stepper_x] or [stepper_y]; several blocks of it are read as Klipper merges them."""
+        sections = self.sections.get("stepper_" + axis, [])
+        return SplitSection(sections) if len(sections) > 1 else self.one("stepper_" + axis, required)
 
 
 def is_sensor_section(name):
@@ -540,9 +588,10 @@ def validate_generic_names(graph, existing):
     if existing and existing.name.lower() == "beacon_accel_homing":
         recognized.add((existing.document.path, existing.start))
     for axis in ("x", "y"):
-        rail = graph.one("stepper_" + axis, False)
+        rail = graph.rail(axis, False)
         if rail and rail.get("endstop_pin") == "beacon_accel:" + axis:
-            recognized.add((rail.document.path, rail.options["endstop_pin"][0][0]))
+            block = rail.effective("endstop_pin")
+            recognized.add((block.document.path, block.options["endstop_pin"][0][0]))
     for document in graph.documents.values():
         include_headers = {section.start for section in document.sections
                            if section.name.lower().startswith("include ")}
@@ -570,7 +619,7 @@ def plan_gentle_homing(graph, args, existing):
     acceleration_limit = load_motion_policy().GENTLE_MAX_ACCEL
     owned = {}
     for axis in ("x", "y"):
-        rail = graph.one("stepper_" + axis, False)
+        rail = graph.rail(axis, False)
         if (rail is not None and rail.get("endstop_pin", "").lstrip("!^~") in
                 ("accel_homing:" + axis, "beacon_accel:" + axis)):
             owned[axis] = rail
@@ -657,14 +706,14 @@ def validate_homing_speeds(graph, args, family, existing, homing_accel_override=
         # These settings belong to the whole backend. A partial update must
         # not invalidate another rail already connected to this plugin.
         for axis in ("x", "y"):
-            rail = graph.one("stepper_" + axis, False)
+            rail = graph.rail(axis, False)
             if (axis not in axes and rail is not None
                     and rail.get("endstop_pin", "").lstrip("!^~") in
                     ("accel_homing:" + axis, "beacon_accel:" + axis)):
                 axes.append(axis)
     speeds = {}
     for axis in axes:
-        rail = graph.one("stepper_" + axis)
+        rail = graph.rail(axis)
         try:
             original_speed = float(rail.get("homing_speed", "5"))
         except ValueError:
@@ -811,7 +860,7 @@ def make_plan(source, selected, args):
         if existing:
             existing.generic_name()
         for axis in ("x", "y"):
-            rail = graph.one("stepper_" + axis, False)
+            rail = graph.rail(axis, False)
             if rail:
                 rail.generic_pin(axis)
         messages.append("Generic plugin section and X/Y pin names requested; active calibration and SAVE_CONFIG preserved.")
@@ -827,6 +876,12 @@ def make_plan(source, selected, args):
                            "Preserved configured" if args.homing_speed is None else "Explicitly selected",
                            ", ".join("%s=%.12g mm/s" % (axis.upper(), speed)
                                      for axis, (_rail, speed, _effective) in speeds.items())))
+    for axis, (rail, _speed, _effective) in speeds.items():
+        if isinstance(rail, SplitSection):
+            messages.append("[%s] has %d blocks (%s). They are read as Klipper merges them: a later "
+                            "value replaces an earlier one, and each setting is changed in the block "
+                            "whose value is in use."
+                            % (rail.name, len(rail.sections), rail.places()))
     migrated = {}
     for axis, (rail, _speed, _effective) in speeds.items():
         try:

@@ -1296,7 +1296,12 @@ class HostFixture(unittest.TestCase):
         self.assertEqual(self.config.read_bytes(), (CONFIG + SAVED).encode())
 
     def test_duplicate_sections_options_and_recursive_includes_rejected(self):
+        # A rail in two blocks is read as Klipper merges it (test_installer_split_rails);
+        # any other section in two places is still refused.
         self.axes.write_text(AXES + "\n[stepper_x]\nendstop_pin: PA1\n")
+        changes, _, _ = self.plan()
+        self.assertTrue(changes[self.axes]["data"].endswith(b"\n[stepper_x]\nendstop_pin: accel_homing:x\n"))
+        self.axes.write_text(AXES + "\n[tmc2209 stepper_x]\nrun_current: 1.0\n")
         with self.assertRaisesRegex(installer.InstallError, "exactly one"):
             self.plan()
         self.axes.write_text(AXES.replace("homing_speed: 150", "homing_speed: 150\nhoming_speed: 10"))
