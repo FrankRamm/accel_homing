@@ -36,6 +36,9 @@ PYTHONPATH=tests python3 -B -m unittest -v \
   test_workflows test_calibration_auto_return test_calibration_limits \
   test_beta_calibration test_beta_capture_charts
 
+# Axis size: simulated stops, then the real endstop module with a stubbed move.
+PYTHONPATH=tests python3 -B -m unittest -v test_find_size test_find_size_core
+
 # Installation/update transactions in disposable local directories.
 PYTHONPATH=tests python3 -B -m unittest -v \
   test_installer test_installer_interrupt test_installer_split_rails test_updater \

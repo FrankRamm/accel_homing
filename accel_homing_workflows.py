@@ -425,6 +425,7 @@ class AccelHomingWorkflows:
         self.noise_seeds = {}
         self.in_home = False
         self.home_axis = None
+        self.find_size = None  # loaded by its command, never a boot-time dependency
         self.timer = self.reactor.register_timer(self._timeout)
         self.printer.register_event_handler("klippy:shutdown", self._shutdown)
         self.printer.register_event_handler("klippy:disconnect", self._disconnect)
@@ -451,6 +452,8 @@ class AccelHomingWorkflows:
                  "Measure repeated X/Y commanded homing travel and accelerometer captures"),
                 ("ACCEL_HOMING_TROUBLESHOOT", self.cmd_TROUBLESHOOT,
                  "Collect fixed-setting repeated-home diagnostic evidence without recalibration"),
+                ("ACCEL_HOMING_FIND_SIZE", self.cmd_FIND_SIZE,
+                 "Travel between both stops of X or Y and suggest position_endstop and position_max"),
                 ("ACCEL_HOMING_STATUS", self.cmd_STATUS,
                  "Show calibration progress, model and chart output paths")):
             self.gcode.register_command(name, callback, desc=description)
@@ -1294,6 +1297,10 @@ class AccelHomingWorkflows:
             verification = session.get("cruise_verification")
             return (verification["threshold_g"] if verification is not None and verification["active"]
                     and self.calibration_reference(axis) else 0.0)
+        if session is not None and session.get("mode") == "find_size":
+            # Its evidence is steady travel from the centre to the homing stop,
+            # not full traverses in both directions.
+            return 0.0
         return self.ordinary_cruise_threshold(axis)[0]
 
     @staticmethod
@@ -4130,7 +4137,7 @@ class AccelHomingWorkflows:
                 return extractor
         raise self._error("Beta requires the actual toolhead motion_report trapq extractor before motion")
 
-    def _beta_current_context(self, axis):
+    def _beta_current_context(self, axis, purpose="Beta"):
         settings = self._status("configfile").get("settings", {})
         steppers = {stepper.get_name() for stepper in self.owner.toolhead.get_kinematics().get_steppers()
                     if stepper.is_active_axis(axis)}
@@ -4151,7 +4158,8 @@ class AccelHomingWorkflows:
         helper = None
         if factory is not None and callable(getattr(factory, "_set_homing_current", None)):
             if not callable(getattr(self.owner.toolhead, "get_active_rails_for_axis", None)):
-                raise self._error("Beta native homing-current helper lacks its active-rail API before motion")
+                raise self._error("%s native homing-current helper lacks its active-rail API before motion"
+                                  % purpose)
             # Newer Kalico requires a G28 command on its Homing state. Creating
             # the axis-specific command provides context without dispatching it.
             try:
@@ -4179,8 +4187,9 @@ class AccelHomingWorkflows:
             self.session["beta_driver_current_context"] = context
         if changed and helper is None:
             context["matching"] = "unsupported_changed_homing_current"
-            raise self._error("Beta found changed homing_current but the installed native homing-current "
-                              "helper is unavailable; current conditions cannot be matched before motion")
+            raise self._error("%s found changed homing_current but the installed native homing-current "
+                              "helper is unavailable; current conditions cannot be matched before motion"
+                              % purpose)
         return helper, context
 
     def _beta_motion_plan(self, session):
@@ -5127,6 +5136,17 @@ class AccelHomingWorkflows:
         self._begin(gcmd, "calibration", pending["axis"], calibration_grid=grid, previous_accuracy=session)
         self.session.update(accuracy_recovery=dict(pending), source_accuracy=source_accuracy)
         self._run_calibration()
+
+    def cmd_FIND_SIZE(self, gcmd):
+        if self.find_size is None:
+            try:
+                module = _ah_compat_sibling_module("accel_homing_find_size", __package__, __file__)
+                self.find_size = module.FindSize(self)
+            except Exception as exc:
+                raise gcmd.error("ACCEL_HOMING_FIND_SIZE could not load: %s. Update the complete "
+                                 "accel_homing checkout before retrying; no motion was requested"
+                                 % exc) from exc
+        self.find_size.command(gcmd)
 
     def cmd_TROUBLESHOOT(self, gcmd):
         requested = str(gcmd.get("AXIS", "XY")).strip().lower()

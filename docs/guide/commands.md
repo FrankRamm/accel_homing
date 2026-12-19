@@ -20,7 +20,7 @@ commands belong in [a terminal on your printer](glossary.md#terminal) instead
 Some commands make the printer move on its own. Do these steps first, every
 time. Skipping them can crash the toolhead.
 
-Before CALIBRATE, TEST, CHARTS, ACCURACY, TROUBLESHOOT, EXPERIMENT or BETA
+Before CALIBRATE, TEST, CHARTS, ACCURACY, TROUBLESHOOT, EXPERIMENT, BETA or FIND_SIZE
 (in plain words: before any command below that homes or moves the printer):
 
 1. Keep the printer idle and unpaused, with no queued motion or other active
@@ -67,6 +67,7 @@ not move anything.
 | `ACCEL_HOMING_CHARTS_GENERATE CENTERED=1` | Home/chart X then Y. Optional `AXIS=X` or `Y` selects one; omit for both. | Homes and draws charts of what the sensor saw. |
 | `ACCEL_HOMING_ACCURACY AXIS=X SAMPLES=10 CENTERED=1` | Repeated travel measurement. `AXIS=X|Y|XY`, default `XY`; integer `SAMPLES=2..50`, default 10. Recovery can start a saving calibration; see below. | Checks how repeatable your homing is. |
 | `ACCEL_HOMING_TROUBLESHOOT AXIS=Y SAMPLES=50 CENTERED=1` | Per-home diagnostic capture. `AXIS=X|Y|XY`, default `XY`; integer `SAMPLES=2..50`, default 50. Keeps active homing settings; no calibration, save or restart. Preserves available evidence on failure. | Records detailed data about each home, to find out why homing misbehaves. |
+| `ACCEL_HOMING_FIND_SIZE AXIS=X CENTERED=1` | Required `AXIS=X` or `Y`. Travels between both mechanical stops and reports the distance between the triggers. Integer `SAMPLES=2..20` traverses, default 4; `SEARCH_MARGIN=0..100` mm, default 20. Report only: no save or restart, the axis stays unhomed. Not with `gentle_homing`. See [axis size](#axis-size-dev). | Measures how long an axis really is and suggests `position_endstop` and `position_max`. Hits both ends of the axis. |
 | `ACCEL_HOMING_BETA_CALIBRATE AXIS=X CENTERED=1` | Experimental moving-noise calibration proposal for X or Y. Optional `START_THRESHOLD`, `STEP`, `SAVE_CONFIG=0`; rejects `SAVE_CONFIG=1`. | Experimental calibration. |
 | `ACCEL_HOMING_CANCEL` | Cancel owned workflow/pending preparation and restore temporary settings when handled. Not an emergency stop. | Stops a running plugin command. It is not an emergency stop. |
 | `SET_ACCEL_HOMING AXIS=X THRESHOLD=1` | Temporary threshold for X or Y; optional compatibility `IMPACT_SIGN` accepts `-1`, `0`, `1`; until restart. | Tries a different threshold until the next restart, without saving it. |
@@ -295,6 +296,65 @@ recovery calibration. Available rejected, cancelled and failed-run evidence is
 retained. Files and graphs are produced after motion cleanup; console and
 STATUS report the bundle paths. Share the complete bundle, not only a PNG.
 See [diagnostic contents and interpretation](../advanced/diagnostic-capture.md).
+
+## Axis size (dev)
+
+This part is only in the [test version](glossary.md#stable-and-test-versions)
+(newer features, may have bugs). It has not been tested on a printer yet.
+
+It measures the travel of one axis between its two mechanical stops, so you
+can correct `position_endstop` and `position_max`. Calibrate the axis first,
+do the [preparation](#prepare-every-moving-workflow), then run:
+
+```gcode
+ACCEL_HOMING_FIND_SIZE AXIS=X CENTERED=1
+```
+
+The axis first homes to its normal stop. Then it travels to the other stop and
+back, four times by default (`SAMPLES=2..20`), with the configured homing speed
+and threshold. Before each traverse it moves 5 mm off the stop it just touched.
+At the end it returns to the measured middle. Nothing is saved, Z never moves
+and the axis stays unhomed, so you can run the other axis next.
+
+The console shows the distance of every traverse, their median and a
+suggestion:
+
+- Homing towards the maximum: `position_max` and `position_endstop` become
+  `position_min` plus the size. `position_min` is taken as the far stop. This
+  moves every coordinate of that axis by the change of `position_endstop`, so
+  check bed mesh, probe and parking positions.
+- Homing towards the minimum: `position_max` becomes `position_endstop` plus
+  the size. `position_endstop` keeps its value, so coordinates do not move.
+
+Suggested values are rounded down to 0.01 mm. Enter them in `printer.cfg`
+yourself and restart. A saved calibration of that axis belongs to the old
+values: homing then asks you to calibrate the axis again.
+
+Limits and checks:
+
+- The first search covers at most the configured centre-to-stop distance plus
+  `calibration_travel_tolerance` plus `SEARCH_MARGIN`. Each traverse covers at
+  most the configured axis length plus `SEARCH_MARGIN` (together at most
+  1000 mm). If the real axis is longer than that, raise `SEARCH_MARGIN` or
+  correct `position_max` roughly first.
+- The far stop was never calibrated. If its impact stays below the threshold,
+  the motor pushes into it for the rest of the search. Keep the emergency
+  stop in reach. The [cruise threshold](calibration.md#cruise-threshold) is
+  not used here.
+- The first impact must come after more than 20 mm. A traverse shorter than
+  the configured length minus `calibration_travel_tolerance`, or traverses
+  that differ by more than 1.5 mm, end the run without a suggestion. Any
+  failure switches the XY motors off; centre by hand before trying again.
+- `ACCEL_HOMING_CANCEL` only runs after the command has finished. Use the
+  emergency stop to halt it.
+- The size is motor steps between two accelerometer triggers, not a measured
+  position. It includes the trigger delay at both stops (it reads slightly
+  long), belt stretch and any lost steps.
+- Requires `homing_retract_dist: 0`, like the other workflows, and does not
+  run with `gentle_homing: True`.
+
+`ACCEL_HOMING_STATUS` keeps the last result, including every traverse, under
+`last_result`.
 
 ## Stationary noise and charts
 
