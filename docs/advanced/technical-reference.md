@@ -422,6 +422,35 @@ The record gets `lost_steps` with `difference_mm`, `period_mm` and `periods`
 (empty without a match). A match prints one console line and adds `N x 4 full
 steps off its start position` to the status line. The home is not changed.
 
+A re-home that verifies a G28 (a confirmation touch, or a `min_home_dist`
+re-home) directly follows the touch before it. Its `lost_steps` also has
+`previous_push_mm`, the `post_trigger_mm` of that touch, and `beyond_push`.
+Both are missing on any other home, and when that touch was not an impact or
+its push is unknown. A motor that is pushed against the stop slips once it is
+2 full steps behind and springs back a whole cycle, so a push explains a loss
+of up to itself plus 2 full steps of axis travel: half the sum of the 4-step
+distances over all motors of the axis, 0.4 mm on cartesian and CoreXY with a
+1.8° motor and a 20-tooth GT2 pulley. The travel also differs by how much
+later after contact one touch triggered than the other, a few milliseconds
+even with a good threshold. `beyond_push` is true when the difference
+
+- is more than `previous_push_mm` + those 2 full steps + a margin of 4 ms at
+  the homing speed, at least 0.1 mm,
+- is at most 3 mm + `previous_push_mm` (counted up to 1.5 mm); further off,
+  the touch before was elsewhere.
+
+It does not ask for a multiple of the period, and is `null` when the period or
+the speed is unknown. When true, the status line gets `... mm further than its
+start position said, more than the push before explains`. One such touch does
+not tell a push before either of the two triggers from a trigger away from the
+stop, so the console line of a match names both. When a G28 has at least two
+confirmation touches, all of them have `beyond_push` and
+`steady_before_trigger` true and their differences agree within 0.5 mm, the
+notice after extra touches and the `stop not confirmed` error say that steps
+were probably lost before the trigger. None of it changes which homes are
+accepted. See
+[steps lost before the trigger](../guide/troubleshooting.md#steps-lost-before-the-trigger).
+
 ## Calibration qualification and saving
 
 Current simple calibration uses the selected sensor's explicit map, or learns
@@ -544,9 +573,10 @@ session, runs on the normal threshold and adds one line to the history.
 A touch confirms when it is past the start of the move and its travel is
 within `-1.5 .. +1.5 mm + lost steps` of the distance its start lies behind
 the candidate, or of an earlier touch from the same start that stopped short
-and was past the start of its move too. Lost steps are bounded by the
+and was past the start of its move too. For lost steps the window allows the
 `post_trigger_mm` of the touch it is compared with (the candidate, or that
-earlier touch), at most 1.5 mm. "Past the start of the move" comes from
+earlier touch), at most 1.5 mm; the real loss can be larger, see
+[lost-step check](#lost-step-check). "Past the start of the move" comes from
 `steady_before_trigger` in the record: the commanded step rate 40 ms before
 the trigger sample was at least 95% of the rate at it, both taken over 10 ms
 of step history. Without step history the estimate `speed^2 / (2 *

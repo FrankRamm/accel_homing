@@ -27,6 +27,24 @@ def margin_rig(noise, cruise, checks=0, impact=10.0, base=1.0):
     return rig
 
 
+# X of a bug report, tested at 1.75 g: the ten checks, five weak contacts and five saturated readings.
+REPORT = (16.015, 16.015, 1.967, 16.015, 1.973, 1.787, 1.985, 16.015, 1.999, 16.015)
+REPORT_NOISE = (1.65, 1.71, 1.72, 1.65, 1.61, 1.69, 1.63, 1.58, 1.73, 1.59, 1.73)
+REPORT_CRUISE = (1.31, 1.71, 1.63, 1.30, 1.61, 1.32, 1.34, 1.30, 1.35, 1.29, 1.59)
+
+
+def report_rig(peaks, discovery=16.015, noise=REPORT_NOISE, cruise=REPORT_CRUISE):
+    """That calibration with these peaks; only the travel limits of the checks are from the report."""
+    rig = Rig()
+    travels = (150.0, 150.713, 151.0, 149.981, 151.6, 151.281, 150.3, 150.5, 151.2, 150.4, 151.5)
+    rig.home_results.extend(dict(noise_g=n, cruise_peak_g=c, impact_peak_g=p, travel_mm=t, travel_mm_exact=t)
+                            for n, c, p, t in zip(noise, cruise, (discovery,) + tuple(peaks), travels))
+    rig.owner.homing_accel = 1000.0
+    rig.owner.rails_by_axis["x"].info.speed = 50.0
+    rig.owner.cruise_threshold_set, rig.owner.cruise_threshold_g = set(), {"x": 0.0, "y": 0.0}
+    return rig
+
+
 def warnings(rig):
     return [line for line in rig.output if "calibration margin warning" in line]
 
@@ -302,6 +320,103 @@ class PreContactRaiseTests(unittest.TestCase):
         # A sensor without a known range has no ceiling of its own.
         workflow.owner.full_scale_g = None
         self.assertEqual(saved(11.0, 17.0, 10.5), 0.8 * 17.0)
+
+
+class ImpactGroupTests(unittest.TestCase):
+    """The margin warning says when the checks split into weak contacts and much stronger readings."""
+    GROUPS = (". Within 1.62 mm of travel, 5 of the ten checks peaked at 1.999 g or less and 5 at 16.015 g or more. "
+              "The weak ones are most likely contacts with the stop, not false triggers, and the strong ones can be "
+              "the motor slipping after such a contact went unnoticed. Do not raise x_threshold by hand: the motor "
+              "would push on after a weak contact and lose steps before the stronger reading triggers")
+
+    def warning(self, rig, start=1.75):
+        rig.calibrate(save=0, START_THRESHOLD=start)
+        self.assertEqual(rig.workflow.last_result["result"], "calibrated")
+        self.assertEqual(len(warnings(rig)), 1)
+        return warnings(rig)[0]
+
+    BOTH = ("99% of the 1.75 g threshold being saved (warning from 80%). The start-up jolt is the larger one, but "
+            "both readings are that high, so ordinary homes can trigger early as the move starts or mid-travel. "
+            "For the start-up jolt, lower homing_accel (now 1000 mm/s^2); for the steady-travel vibration, try a "
+            "different homing_speed or the notch filter; at 50 mm/s the motor full-step frequency, the usual tone, "
+            "is homing_speed / rotation_distance * full_steps_per_rotation. Calibrate again after the change. The "
+            "threshold could not be raised")
+    START_UP = ("The start-up jolt is the larger one, so ordinary homes can trigger early as the move starts; "
+                "lower homing_accel (now 1000 mm/s^2) and calibrate again. The threshold could not be raised")
+
+    def test_both_remedies_when_the_smaller_steady_reading_alone_would_warn_too(self):
+        # 80% of the 1.75 g threshold is 1.4 g; the start-up reading is 1.73 g each time.
+        for cruise, expected, other in ((1.71, self.BOTH, self.START_UP), (1.41, self.BOTH, self.START_UP),
+                                        (1.39, self.START_UP, self.BOTH)):
+            with self.subTest(cruise=cruise):
+                text = self.warning(report_rig(REPORT, cruise=(1.0,) * 10 + (cruise,)))
+                self.assertIn(expected, text)
+                self.assertNotIn(other, text)
+
+    def test_travel_notice_is_left_out_only_next_to_the_group_text(self):
+        # Both calibrations travel about 0.9 mm too far, which on its own gives the lower homing_speed advice.
+        for peaks, named in ((REPORT, True), ([1.8] * 10, False)):
+            with self.subTest(named=named):
+                rig = report_rig(peaks)
+                self.assertEqual("of the ten checks peaked" in self.warning(rig), named)
+                notices = [line for line in rig.output if "a lower homing_speed reduces it" in line]
+                self.assertEqual(len(notices), 0 if named else 1)
+                saved = metadata(rig)
+                self.assertGreater(saved["median_travel_excess_mm"], 0.5)
+                self.assertEqual(rig.workflow.last_result["travel_excess_mm"]["median_mm"],
+                                 saved["median_travel_excess_mm"])
+
+    def test_travel_notice_stays_when_the_groups_come_without_a_margin_warning(self):
+        rig = report_rig(REPORT, noise=(1.0,) * 11, cruise=(0.5,) * 11)
+        rig.calibrate(save=0, START_THRESHOLD=1.75)
+        self.assertEqual(warnings(rig), [])
+        self.assertEqual(len([line for line in rig.output if "a lower homing_speed reduces it" in line]), 1)
+
+    def test_the_two_groups_of_the_report_are_named(self):
+        rig = report_rig(REPORT)
+        self.assertTrue(self.warning(rig).endswith(WEAK_IMPACTS % ("2.595", "1.787", "1.75") + self.GROUPS))
+        self.assertEqual(metadata(rig)["saved_threshold_g"], 1.75)
+
+    def test_no_sentence_without_two_clear_groups(self):
+        weak, strong = 1.8, 16.0
+        for name, peaks in {"one weak group": [weak] * 9 + [2.0], "one strong check": [weak] * 9 + [strong],
+                            "one weak check": [weak] + [strong] * 9,
+                            "a check between the groups": [weak] * 5 + [strong] * 4 + [5.0]}.items():
+            with self.subTest(name):
+                self.assertTrue(self.warning(report_rig(peaks)).endswith(WEAK_IMPACTS % ("2.595", "1.8", "1.75")))
+
+    def test_the_discovery_home_does_not_count_as_a_check(self):
+        rig = report_rig([1.8] + [16.0] * 9, discovery=1.8)
+        self.assertTrue(self.warning(rig).endswith(WEAK_IMPACTS % ("2.595", "1.8", "1.75")))
+
+    def test_group_limits_are_twice_and_four_times_the_weakest_impact(self):
+        for weak, strong, named in ((3.6, 7.2, True), (3.61, 7.2, False), (3.6, 7.19, False)):
+            with self.subTest(weak=weak, strong=strong):
+                rig = report_rig([1.8, weak] + [strong] * 8)
+                self.assertEqual("of the ten checks peaked" in self.warning(rig), named)
+
+    def test_no_sentence_when_the_sensor_range_is_the_limit(self):
+        rig = report_rig([17.0] * 5 + [80.0] * 5, discovery=17.0, noise=(10.5,) * 11, cruise=(5.0,) * 11)
+        self.assertTrue(self.warning(rig, start=11.0).endswith(SENSOR_RANGE % ("15.75", "12.8")))
+        self.assertEqual(metadata(rig)["pre_contact_margin"]["threshold_bound"], "sensor_range")
+
+    def test_the_sentence_changes_nothing_that_is_saved(self):
+        def saved(rig):
+            values = dict(rig.configfile.saved)
+            model = metadata(rig)
+            run_id = model["run_id"]
+            del values[(SECTION, "x_metadata")], model["created_utc"]
+            return values, json.loads(json.dumps(model).replace(run_id, "run"))
+
+        named, plain = report_rig(REPORT), report_rig(REPORT)
+        self.assertIn("of the ten checks peaked", self.warning(named))
+        with mock.patch.object(plain.workflow, "_impact_groups_text", return_value=""):
+            self.assertNotIn("of the ten checks peaked", self.warning(plain))
+        self.assertEqual(saved(named), saved(plain))
+        # The rule sees only the weakest impact: without the strong group it saves the same threshold.
+        single = report_rig([min(peak, 2.0) for peak in REPORT])
+        self.warning(single)
+        self.assertEqual(saved(single)[0], saved(named)[0])
 
 
 class ExactCalibrationsTests(unittest.TestCase):

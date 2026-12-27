@@ -876,6 +876,7 @@ class AccelHomingWorkflows:
                                     axis.upper(), key, saved.get(key), value)
                     break
         self._cruise_margin_notice()
+        self._manual_threshold_notice()
 
     def _snapshot(self):
         return (tuple(self.owner.toolhead.get_position()),
@@ -1288,6 +1289,39 @@ class AccelHomingWorkflows:
                     logging.warning(msg)
         except Exception:
             logging.exception("accel_homing: cruise threshold margin notice failed")
+
+    def _manual_threshold_notice(self):
+        """Start-up advice, never an error: a manual threshold above the weakest calibrated impact."""
+        try:
+            if self.gentle_homing:
+                return
+            warn = getattr(self.printer.lookup_object("configfile", None), "runtime_warning", None)
+            for axis in sorted(self.manual_axes & set(self.model.thresholds) & set(self.owner.rails_by_axis)):
+                metadata, threshold = self.model.metadata[axis], self.owner.threshold_g[axis]
+                # Gentle and NOTCH=AUTO models record no weakest impact.
+                peak, speed = metadata.get("weakest_impact_peak_g"), metadata.get("effective_homing_speed_mm_s")
+                if any(type(value) not in (int, float) or not value > 0 for value in (peak, speed)):
+                    continue
+                context = self._model_context(axis)
+                # The recorded peak says nothing about another sensor, stop, metric or filter.
+                if (metadata.get("impact_metric") != "mapped_axis" or metadata.get("axis_mapping_invalidated")
+                        or any(key not in metadata or metadata[key] != context[key]
+                               for key in ("sensor", "backend", "sensor_axes_map", "geometry"))
+                        or metadata.get("signal_filter", {"type": "disabled"}) != self._filter_settings(axis)):
+                    continue
+                # A faster home can hit harder than the calibration did; a slower one only softer.
+                if self._effective_homing_motion(axis)[0] > speed or not threshold > peak:
+                    continue
+                msg = ("accel_homing: %s threshold %.6g g, set by hand, is above the weakest impact (%.6g g) its "
+                       "calibration measured at the stop. A contact that weak does not trigger, so the motor can "
+                       "push on and lose steps before a stronger reading does. Calibrate %s again instead, and "
+                       "follow any margin warning it prints." % (axis.upper(), threshold, peak, axis.upper()))
+                if callable(warn):
+                    warn(msg)
+                else:
+                    logging.warning(msg)
+        except Exception:
+            logging.exception("accel_homing: manual threshold notice failed")
 
     def cruise_threshold(self, axis):
         """Cruise threshold for the next first-pass home of this axis; 0 when none applies."""
@@ -3256,6 +3290,27 @@ class AccelHomingWorkflows:
                 "homing_speed_mm_s": speed, "homing_accel_mm_s2": accel,
                 "full_step_hz": self._full_step_hz(axis, speed)}
 
+    def _impact_groups_text(self, axis, margin, weakest_peak):
+        """Advice only: the ten checks split into weak and much stronger impacts at the same travel.
+
+        Empty unless the margin warning is printed and the weakest impact is what limits the threshold.
+        """
+        if not margin["warning"] or margin["threshold_bound"] != "weakest_impact":
+            return ""
+        checks = self.session["validation_records"]
+        peaks = [record["impact_peak_g"] for record in checks]
+        weak = [peak for peak in peaks if peak <= 2.0 * weakest_peak]
+        # Amplitude-limited peaks are lower bounds, so they can only belong further up.
+        strong = [peak for peak in peaks if peak >= 4.0 * weakest_peak]
+        if len(weak) < 2 or len(strong) < 2 or len(weak) + len(strong) != len(peaks):
+            return ""
+        return (". Within %.2f mm of travel, %d of the ten checks peaked at %.6g g or less and %d at %.6g g or "
+                "more. The weak ones are most likely contacts with the stop, not false triggers, and the strong "
+                "ones can be the motor slipping after such a contact went unnoticed. Do not raise %s_threshold "
+                "by hand: the motor would push on after a weak contact and lose steps before the stronger "
+                "reading triggers" % (self._repeatability_spread(checks), len(weak), max(weak), len(strong),
+                                      min(strong), axis))
+
     def _pre_contact_notice(self, axis, margin, weakest_peak):
         if not margin["warning"]:
             return
@@ -3272,12 +3327,19 @@ class AccelHomingWorkflows:
                              "mid-travel; %s. Calibrate again after the change." % steady,
         }.get(margin["larger"], "Steady travel was not measured, so the larger source is unknown. For a start-up "
                                 "jolt, %s; for steady-travel vibration, %s." % (startup, steady))
+        if (margin["larger"] == "start_up"
+                and margin["worst_cruise_peak_g"] >= margin["warning_fraction"] * margin["threshold_g"]):
+            # Less start-up jolt alone would leave the warning in place.
+            advice = ("The start-up jolt is the larger one, but both readings are that high, so ordinary homes can "
+                      "trigger early as the move starts or mid-travel. For the start-up jolt, %s; for the "
+                      "steady-travel vibration, %s. Calibrate again after the change." % (startup, steady))
         # A warning means the raise to margin_factor x the largest reading was stopped short.
         wanted = "%.6g g, %.3g x the largest reading" % (margin["wanted_threshold_g"], margin["margin_factor"])
         if margin["threshold_bound"] == "weakest_impact":
             limit = ("The threshold could not be raised to %s: the impacts are too weak relative to this "
                      "vibration, and the weakest one (%.6g g) limits the saved threshold to %.6g g" % (
                          wanted, weakest_peak, margin["threshold_ceiling_g"]))
+            limit += self._impact_groups_text(axis, margin, weakest_peak)
         elif margin["threshold_bound"] == "sensor_range":
             limit = ("The threshold could not be raised to %s: the sensor-range ceiling limits the saved "
                      "threshold to %.6g g" % (wanted, margin["threshold_ceiling_g"]))
@@ -3488,7 +3550,9 @@ class AccelHomingWorkflows:
                 raise self._error("qualified notch homes do not have a consistent sensor sample rate")
             metadata["filter_sample_rate_hz"] = rates[0]
         encoded_metadata = json.dumps(metadata, separators=(",", ":"), allow_nan=False)
-        self._travel_excess_notice(axis, excess, "validation homes")
+        # That notice advises a lower homing_speed; the two-group text of the margin warning the opposite.
+        if pre_contact is None or not self._impact_groups_text(axis, pre_contact, weakest_peak):
+            self._travel_excess_notice(axis, excess, "validation homes")
         if pre_contact is not None:
             self._pre_contact_notice(axis, pre_contact, weakest_peak)
         if session.get("auto_notch"):
