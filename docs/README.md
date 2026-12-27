@@ -21,6 +21,7 @@ Start with the guide, in order. The advanced and development pages are for speci
 - [Homing comparison experiment](advanced/experiment.md): compare normal and shorter batch-delivery intervals.
 - [Beta moving-noise calibration](advanced/beta.md): a separate supervised experiment that proposes a threshold from moving noise.
 - [MCU trigger](advanced/mcu-trigger.md): let patched ADXL345 firmware stop the homing move itself (experimental).
+- [Interrupt pin](advanced/interrupt-pin.md): let the ADXL345's interrupt output stop the homing move on stock firmware, on boards that connect it (experimental).
 - [Technical reference](advanced/technical-reference.md): detector, preparation and transport policies behind the options.
 
 ## Development

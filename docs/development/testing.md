@@ -29,16 +29,20 @@ modules' test cases. These POSIX shell commands also work in WSL:
 PYTHONPATH=tests python3 -B -m unittest -v \
   test_backends test_motion_policy test_sample_age70 test_sample_age_removal \
   test_warmup_timing test_trigger test_fast_stop test_stall_guard test_push_limit \
-  test_trigger_interpolation test_lost_steps test_mcu_trigger
+  test_trigger_interpolation test_lost_steps test_mcu_trigger test_interrupt_pin
 
 # Workflow return, cancellation and Beta capture/current contracts.
 PYTHONPATH=tests python3 -B -m unittest -v \
   test_workflows test_calibration_auto_return test_calibration_limits \
   test_beta_calibration test_beta_capture_charts
 
+# Axis size: simulated stops, then the real endstop module with a stubbed move.
+PYTHONPATH=tests python3 -B -m unittest -v test_find_size test_find_size_core
+
 # Installation/update transactions in disposable local directories.
 PYTHONPATH=tests python3 -B -m unittest -v \
-  test_installer test_installer_split_rails test_updater test_bootstrap_short
+  test_installer test_installer_interrupt test_installer_split_rails test_updater \
+  test_bootstrap_short
 ```
 
 Use the full discovery command above before reporting the integrated result.

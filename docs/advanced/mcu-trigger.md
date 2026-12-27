@@ -16,6 +16,9 @@ sample, sets the position and raises every data fault, as before.
 
 Only simulated so far. Needs firmware you build yourself. Try it supervised.
 
+On a board that connects the chip's interrupt output to its MCU,
+[interrupt pin](interrupt-pin.md) does the same on stock firmware.
+
 ## What it needs
 
 - An ADXL345 as `accel_chip`, on Klipper's own `[adxl345]` driver.

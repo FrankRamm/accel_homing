@@ -3,6 +3,7 @@
 A motor that loses steps ends up whole electrical cycles away, 4 full steps
 each. The check only reports; it never changes or fails a home.
 """
+import logging
 import types
 import unittest
 from unittest import mock
@@ -74,6 +75,42 @@ class GridTest(unittest.TestCase):
                 self.assertIsNone(plugin.lost_step_periods(difference, period))
 
 
+class BeyondPushTest(unittest.TestCase):
+    def test_a_loss_is_held_against_the_push_two_full_steps_and_the_trigger_delay(self):
+        half = 0.4      # mm, 2 full steps of the axis: cartesian and CoreXY alike
+        for push, difference, speed, expected in (
+                # X of the report: (push of the touch before, extra travel).
+                (0.631, 2.0, 50.0, True), (0.294, 2.006, 50.0, True), (0.375, 2.0, 50.0, True),
+                (0.137, 0.8, 30.0, True), (0.219, 0.813, 30.0, True), (0.256, 0.806, 30.0, True),
+                (0.269, 0.812, 30.0, True),
+                # Y of the same printer.
+                (0.388, 0.006, 50.0, False), (0.269, 0.007, 50.0, False),
+                # One lost cycle: a trigger 4 ms after contact explains more at a higher speed.
+                (0.1, 0.8, 50.0, True), (0.25, 0.8, 50.0, False),
+                (0.05, 0.8, 100.0, False), (0.25, 0.8, 100.0, False), (0.25, 1.6, 100.0, True),
+                # Never less than 0.1 mm of scatter.
+                (0.25, 0.8, 10.0, True), (0.31, 0.8, 10.0, False),
+                # A push that explains the loss, and a touch that is short.
+                (0.5, 0.8, 50.0, False), (1.2, 1.6, 50.0, False), (0.1, -0.8, 50.0, False),
+                # Any distance counts, not only multiples of 4 full steps.
+                (0.1, 1.0, 50.0, True), (0.1, 1.4, 50.0, True),
+                # The touch before was elsewhere: 3 mm and its push, counted up to 1.5 mm.
+                (0.3, 3.2, 50.0, True), (0.1, 3.2, 50.0, False), (2.0, 4.4, 50.0, True),
+                (2.0, 4.8, 50.0, False), (0.3, 30.0, 50.0, False)):
+            with self.subTest(push=push, difference=difference, speed=speed):
+                self.assertIs(plugin.lost_beyond_push(difference, half, push, speed), expected)
+
+    def test_no_claim_without_the_push_the_speed_or_the_geometry(self):
+        nan = float("nan")
+        for difference, half, push, speed in (
+                (0.8, 0.4, None, 50.0), (0.8, 0.4, nan, 50.0), (0.8, 0.4, -0.1, 50.0),
+                (0.8, 0.4, "0.1", 50.0), (0.8, None, 0.1, 50.0), (0.8, 0.0, 0.1, 50.0),
+                (0.8, 0.4, 0.1, None), (0.8, 0.4, 0.1, nan), (0.8, 0.4, 0.1, 0.0),
+                (float("inf"), 0.4, 0.1, 50.0)):
+            with self.subTest(difference=difference, half=half, push=push, speed=speed):
+                self.assertIsNone(plugin.lost_beyond_push(difference, half, push, speed))
+
+
 class PeriodTest(unittest.TestCase):
     def period(self, kin, config=None, axis="x"):
         obj = make_homing(kin=kin)
@@ -93,6 +130,14 @@ class PeriodTest(unittest.TestCase):
         self.assertAlmostEqual(self.period(CoreXY(), settings()), 0.4)
         self.assertAlmostEqual(self.period(CoreXY(), settings(), "y"), 0.4)
 
+    def test_two_full_steps_of_the_axis_are_the_same_on_both_kinematics(self):
+        for kin, count in ((Cartesian(), 1), (CoreXY(), 2)):
+            obj = make_homing(kin=kin)
+            obj.fake_printer.objects["configfile"].get_status = lambda eventtime: settings()
+            shifts = obj._lost_step_shifts("x")
+            self.assertEqual(len(shifts), count)
+            self.assertAlmostEqual(0.5 * sum(shifts), 0.4)
+
     def test_unknown_geometry_gives_no_period(self):
         self.assertIsNone(self.period(Cartesian()))                        # no settings to read
         self.assertIsNone(self.period(Cartesian(), {"settings": {}}))
@@ -105,16 +150,20 @@ class PeriodTest(unittest.TestCase):
 class HomeTest(unittest.TestCase):
     """An axis that Klipper believes 150 mm from its stop when the home starts."""
 
-    def home(self, travel, kin=None, homed=True, config=True, verifying=False, result="impact"):
+    def home(self, travel, kin=None, homed=True, config=True, verifying=False, result="impact",
+             before=None, speed=100.0):
+        """before: the record of the touch of this axis that ended before this home."""
         kin = kin or Cartesian()
         obj = make_homing(kin=kin, toolhead_cls=PositionedToolhead)
         if config:
             obj.fake_printer.objects["configfile"].get_status = lambda eventtime: settings()
         endstop = with_endstops(obj)["x"]
-        rail = FakeRail(endstop, info(speed=100.0, retract=0.0))
+        rail = FakeRail(endstop, info(speed=speed, retract=0.0))
         if homed:
             kin.limits[0] = (0.0, 300.0)
         obj.toolhead.position[0] = 150.0
+        if before is not None:
+            obj.last["x"] = before
         start_session(obj, rail)
         obj.toolhead.position[0] = 450.0       # stock homing forces the start position afterwards
         stationary_stream(obj)
@@ -180,6 +229,94 @@ class HomeTest(unittest.TestCase):
         obj._notice.assert_not_called()
         obj, record = self.home(150.8, result="travel")
         self.assertIsNone(record["lost_steps"])
+
+    def test_confirmation_touch_beyond_the_push_names_both_causes_and_no_threshold(self):
+        obj, record = self.home(150.8, kin=CoreXY(), verifying=True, speed=30.0,
+                                before={"result": "impact", "post_trigger_mm": 0.137})
+        self.assertEqual(record["lost_steps"], {
+            "difference_mm": 0.8, "period_mm": 0.4, "periods": 2,
+            "previous_push_mm": 0.137, "beyond_push": True})
+        self.assertEqual([call[0][0] for call in obj._notice.call_args_list], [
+            "accel_homing: X travelled 0.80 mm further to the stop than its position said (150.80 mm"
+            " instead of 150.00 mm). 2 x 4 full steps of a motor is 0.80 mm on this axis: more than"
+            " the 0.14 mm push after the trigger of the touch before explains. Either the motors"
+            " pushed into the stop, and lost steps, before one of these two touches triggered, or one"
+            " of them triggered away from the stop. This home is taken from its own trigger. If it"
+            " repeats on every home, see 'Steps lost before the trigger' in the troubleshooting guide"])
+        self.assertIn(", 2 x 4 full steps off its start position, 0.80 mm further than its start"
+                      " position said, more than the push before explains", plugin.describe(record))
+        self.assertIs(obj.get_status(0.0)["last"]["x"]["lost_steps"]["beyond_push"], True)
+
+    def test_same_loss_at_a_higher_speed_can_be_the_trigger_delay(self):
+        obj, record = self.home(150.8, kin=CoreXY(), verifying=True, speed=100.0,
+                                before={"result": "impact", "post_trigger_mm": 0.25})
+        self.assertIs(record["lost_steps"]["beyond_push"], False)
+        self.assertIn("most likely while the home before pushed into the stop",
+                      obj._notice.call_args[0][0])
+
+    def test_touch_beyond_the_push_without_a_match_is_only_logged(self):
+        # More than three periods, and between two multiples.
+        for travel, text in ((152.0, "2.00"), (151.0, "1.00")):
+            with self.subTest(travel=travel):
+                obj, record = self.home(travel, kin=CoreXY(), verifying=True, speed=50.0,
+                                        before={"result": "impact", "post_trigger_mm": 0.375})
+                self.assertEqual(record["lost_steps"], {
+                    "difference_mm": travel - 150.0, "period_mm": 0.4, "periods": None,
+                    "previous_push_mm": 0.375, "beyond_push": True})
+                obj._notice.assert_not_called()
+                line = plugin.describe(record)
+                self.assertIn(", %s mm further than its start position said, more than the push"
+                              " before explains" % text, line)
+                self.assertNotIn("full steps", line)
+
+    def test_loss_the_push_explains_keeps_the_notice(self):
+        obj, record = self.home(150.8, verifying=True,
+                                before={"result": "impact", "post_trigger_mm": 0.5})
+        self.assertIs(record["lost_steps"]["beyond_push"], False)
+        self.assertIn("most likely while the home before pushed into the stop",
+                      obj._notice.call_args[0][0])
+        self.assertNotIn("explains", plugin.describe(record))
+
+    def test_no_claim_when_the_touch_before_does_not_give_its_push(self):
+        push = {"result": "impact", "post_trigger_mm": 0.1}
+        for verifying, before in ((False, push),      # steps may have been lost while printing
+                                  (True, None), (True, {"result": "impact"}),
+                                  (True, dict(push, post_trigger_mm=None)),
+                                  (True, dict(push, result="pressed"))):
+            with self.subTest(verifying=verifying, before=before):
+                obj, record = self.home(150.8, verifying=verifying, before=before)
+                self.assertEqual(record["lost_steps"],
+                                 {"difference_mm": 0.8, "period_mm": 0.8, "periods": 1})
+                self.assertIn("most likely while the home before pushed into the stop",
+                              obj._notice.call_args[0][0])
+        obj, record = self.home(150.8, config=False, verifying=True, before=push)
+        self.assertIsNone(record["lost_steps"]["beyond_push"])
+        obj._notice.assert_not_called()
+
+
+class NoticeTest(unittest.TestCase):
+    def test_a_notice_is_logged_once(self):
+        # Klipper's and Kalico's respond_info write the message to the log themselves.
+        obj, console = make_homing(), []
+
+        def respond_info(msg, log=True):
+            if log:
+                logging.info(msg)
+            console.append(msg)
+
+        obj.fake_printer.objects["gcode"].respond_info = respond_info
+        with self.assertLogs(level="INFO") as logs:
+            obj._notice("accel_homing: 100% literal")
+        self.assertEqual([r.getMessage() for r in logs.records], ["accel_homing: 100% literal"])
+        self.assertEqual(console, ["accel_homing: 100% literal"])
+
+    def test_a_console_failure_keeps_the_message_in_the_log(self):
+        obj = make_homing()
+        obj.fake_printer.objects["gcode"].respond_info = mock.Mock(side_effect=RuntimeError("gone"))
+        with self.assertLogs(level="ERROR") as logs:
+            obj._notice("accel_homing: 100% literal")
+        self.assertEqual([r.getMessage() for r in logs.records],
+                         ["accel_homing: could not report a homing notice: accel_homing: 100% literal"])
 
 
 if __name__ == "__main__":

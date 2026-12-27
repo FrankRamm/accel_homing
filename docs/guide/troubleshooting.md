@@ -158,9 +158,10 @@ contact, but never above 80% of the weakest impact. For example, X tested at
 4.25 g that read 3.94 g before contact with impacts of 16 g saves 5.91 g
 instead of 4.75 g. The warning means that cap (or the sensor-range ceiling)
 stopped the raise: a reading before contact still reaches 80% of the saved
-threshold, so ordinary homes can trigger on motion instead of the stop. Its
-last sentence gives the limit. The message also says whether the start-up jolt
-or steady-travel vibration is larger. For the start-up jolt, lower
+threshold, so ordinary homes can trigger on motion instead of the stop. The
+warning gives the limit. The message also says whether the start-up jolt
+or steady-travel vibration is larger, and gives both remedies when the smaller
+steady-travel reading is too high as well. For the start-up jolt, lower
 `homing_accel`. For steady travel, try a different `homing_speed` or the
 [notch filter](../advanced/notch.md); the message names the motor full-step
 frequency, the usual tone. Calibrate again after the change. See
@@ -170,6 +171,25 @@ An axis calibrated before this rule keeps its saved threshold, which can sit
 only 0.5 g above the tested value. If it triggers early without a warning in
 its calibration, calibrate it again. What an ordinary home does with such a
 trigger is under [a home triggers before the stop](#a-home-triggers-before-the-stop).
+
+If the warning goes on with `... of the ten checks peaked at ... g or less and
+... at ... g or more`, the weak hits are most likely the real contact with the
+stop. Do not raise `x_threshold` or `y_threshold` by hand to get rid of them:
+the motor then pushes on and
+[loses steps before it triggers](#steps-lost-before-the-trigger). What to do
+instead is under [pre-contact margin](calibration.md#pre-contact-margin).
+
+**What you see:** a warning at start, `X threshold ... g, set by hand, is above
+the weakest impact (... g) its calibration measured at the stop`.
+
+A manual `x_threshold` in the config replaces the calibrated value, and the
+calibration recorded at least one contact with the stop below it. A contact
+that weak does not trigger, so the motor can push on and
+[lose steps](#steps-lost-before-the-trigger) first. The value is still used as
+set. Calibrate the axis again instead. Saving that calibration replaces the
+manual value; with `NOTCH=AUTO SAVE_CONFIG=1`, remove the manual value first.
+If calibration prints a margin warning, follow
+[pre-contact margin](calibration.md#pre-contact-margin).
 
 **What you see:** `cruise threshold dropped: start-up trigger at ... mm on the
 normal ... g threshold`.
@@ -274,6 +294,16 @@ happens on most homes, calibrate the axis again. Calibration now saves a
 threshold with more room over these readings and warns when it cannot; see
 `calibration margin warning` above.
 
+**What you see:** `accel_homing: <AXIS> needed <n> touches to confirm the stop.
+Touches travelled <t1>/<t2>/... mm; ... Each touch after the first ran <a> to
+<b> mm further than its back-off, more than the push after a trigger can
+explain`.
+
+The stop is confirmed. These touches were probably all at the stop, and the
+motors lost steps on each of them before the trigger. The threshold may be too
+high, rather than too close to the vibration. See
+[steps lost before the trigger](#steps-lost-before-the-trigger).
+
 **What you see:** `accel_homing: <AXIS> cruise threshold <C> g fired mid-travel
 on a <R> g reading that the <T> g threshold would have ignored. Ordinary homes
 of <AXIS> run without a cruise threshold until Klipper restarts`.
@@ -302,10 +332,22 @@ travels:
   the travel vibration. Calibrate again; try another `homing_speed` or the
   [notch filter](../advanced/notch.md).
 - The same travel every time, longer than `<D>` by more than the window (for
-  example `175.00/13.60/13.60/...`): steps are lost while each touch pushes
+  example `150.00/12.00/12.00/...`): steps are lost while each touch pushes
   into the stop. The window allows 1.5 mm plus the push after the trigger,
-  3 mm at most. Lower `homing_speed`; see
-  [the axis loses position or skips steps](#the-axis-loses-position-or-skips-steps-after-homing).
+  3 mm at most. There are two causes. Take how much longer than `<D>` the
+  travel is, and `post_trigger_mm` of the touch before it. That push explains
+  itself plus 2 full steps (0.4 mm with a 1.8° motor and a 20-tooth GT2
+  pulley) plus 4 ms of travel (0.2 mm at 50 mm/s, at least 0.1 mm):
+  - No longer than that: lower `homing_speed`; see
+    [the axis loses position or skips steps](#the-axis-loses-position-or-skips-steps-after-homing).
+  - Longer: the motors probably pushed into the stop before the trigger as
+    well. When this holds for every touch after the first and they agree
+    within 0.5 mm, the error names it: `Each touch after the first ran <a> to
+    <b> mm further than its back-off, more than the push after a trigger can
+    explain`. See
+    [steps lost before the trigger](#steps-lost-before-the-trigger). A lower
+    `homing_speed` can hide it, because the loss then fits the window, but
+    the steps are still lost.
 - The same travel every time, about `<D>` (for example
   `150.00/25.00/25.00/...`): every touch found the stop while the move still
   accelerated, and the back-off had already grown five times. Raise
@@ -423,7 +465,9 @@ taken from its own trigger.
 - On a confirmation touch, the touch before it lost them while it pushed
   into the stop. The last touch of a G28 pushes the same way, and nothing
   measures that one until the next home of the still-homed axis. Reduce the
-  push as in the checks above.
+  push as in the checks above, unless the notice says `more than the ... mm
+  push after the trigger of the touch before explains`: see
+  [steps lost before the trigger](#steps-lost-before-the-trigger).
 - On a G28 of an axis that was still homed, they were lost since the last
   home: in its last push, or while printing.
 - A trigger that came that much early looks the same, so the notice says
@@ -447,6 +491,46 @@ fields of the first pass. They are diagnostic only.
 
 `start_position_mm` and `expected_travel_mm` keep their old meaning: the
 forced start position Klipper uses during homing, not the real one.
+
+### Steps lost before the trigger
+
+**What you see:** one of these after a G28:
+
+- `Each touch after the first ran <a> to <b> mm further than its back-off, more
+  than the push after a trigger can explain`, in the notice that the stop
+  needed more touches or in `stop not confirmed`.
+- `accel_homing: <AXIS> travelled ... more than the <P> mm push after the
+  trigger of the touch before explains. Either ... or ...`. Once, this can also
+  be a single trigger away from the stop, and needs nothing. If it repeats on
+  every home, read on.
+- `<N> mm further than its start position said, more than the push before
+  explains` in the status line or `klippy.log`. A single confirmation touch
+  that ran long by more than three periods, or not by a multiple of them,
+  shows only there.
+
+The sign is a short `post_trigger_mm`, a few tenths of a millimetre, with
+0.8 mm or more lost on every touch. The likely cause: the first contact is weak
+and stays under the threshold. The motors wind up against the stop until they
+slip whole electrical cycles, and the jolt of that is what triggers. It often
+saturates the sensor (`peak 16.01 g` on a ±16 g sensor), so the impact looks
+strong. The plugin sees only the travels, not the contact itself, so this is a
+probable cause, not a measured one.
+
+What to do:
+
+1. Do not raise the threshold by hand. Remove a manual `<axis>_threshold`.
+2. Switch the motors off and move the axis by hand over the last millimetres.
+   Feel what it touches first: a soft or loose part, a cable or a bent tab in
+   front of the stop makes the first contact weak.
+3. Keep `homing_speed` at 50 mm/s or more. A slower contact is weaker still.
+4. If the jolt at the start of the move is what keeps a lower threshold from
+   working, lower `homing_accel`.
+5. Calibrate the axis again.
+6. If calibration prints the same margin warning again, raise `homing_speed`
+   (for example to 70 mm/s) or use the [notch filter](../advanced/notch.md),
+   then calibrate again. A harder contact is easier to tell from vibration.
+   The push after the trigger grows with the speed, so raise it no further
+   than needed.
 
 ### Fast stop switched off
 
@@ -498,6 +582,40 @@ With the accelerometer on another MCU than the steppers, the two must hear
 from each other within 25 ms during a home. Look at the link of the
 accelerometer's MCU (cable, CAN bus load), or set
 [`max_push`](configuration.md#push-limit), which takes that timeout over.
+
+### Interrupt pin
+
+Only with [`interrupt_pin`](../advanced/interrupt-pin.md).
+
+**What you see:** Klipper does not start, with a line that begins
+`accel_homing: interrupt_pin`.
+
+The line names the reason: the pin is used by another section or is on
+another MCU than the ADXL345, the sensor is not an ADXL345, its `rate` is
+not 3200, or `mcu_trigger` is set as well. Compare the pin with the
+[board table](../advanced/interrupt-pin.md#boards), or remove
+`interrupt_pin`.
+
+**What you see:** `MCU trigger switched off until Klipper restarts`, and
+homing goes on.
+
+The console line names the reason, and homing continues through the host:
+
+- `... reads high while the chip's interrupt is off`, `... does not follow
+  the chip's interrupt output` or `... stays high after the chip's interrupt
+  was cleared`: the [wiring check](../advanced/interrupt-pin.md#wiring-check)
+  failed. That pin is not the chip's interrupt output on this board. Correct
+  `interrupt_pin`, or comment it out.
+- `... follows the chip's int2 output, not int1; set interrupt_output: int2`:
+  set `interrupt_output` to the value it names.
+- The chip reported a reading over its threshold while the toolhead was at
+  rest, or one of its registers could not be written.
+
+If the installer set the pin, please report it with the board and the
+Klipper or Kalico version: it recognised the board wrongly.
+
+The two rejected homes and the `Communication timeout during homing` under
+[MCU trigger](#mcu-trigger) apply here in the same way.
 
 ### Push limit stopped or refused the home
 

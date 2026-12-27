@@ -15,7 +15,7 @@ FILES = ("install.sh", "uninstall.sh", "installer.py", "uninstaller.py",
          "accel_homing_model.py", "accel_homing_axes.py", "accel_homing_config.py", "accel_homing_charts.py", "accel_homing_troubleshoot.py",
          "accel_homing_experiment.py",
          "accel_homing_filter.py", "accel_homing_auto.py", "accel_homing_auto_notch.py",
-         "accel_homing_stop.py", "LICENSE", "NOTICE")
+         "accel_homing_stop.py", "accel_homing_find_size.py", "LICENSE", "NOTICE")
 
 
 def main(argv=None):

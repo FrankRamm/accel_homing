@@ -319,6 +319,75 @@ gets `mcu_trigger` with `armed`, `fired`, `value`, `after_onset_ms`, `first`
 The host's stop request still goes to every trsync of the dispatch, the one
 on the accelerometer's MCU included, and the push limit leases all of them.
 
+## Interrupt pin
+
+`interrupt_pin` is the same stop without a firmware patch, for boards that
+connect INT1 or INT2 of the ADXL345 to their MCU. `InterruptTrigger` in
+`accel_homing_stop.py` replaces the two patch commands with the chip's
+activity interrupt and Klipper's own endstop commands; the dispatch
+placement, `home_wait`, the two failures and the record are shared with the
+MCU trigger.
+
+At config time the pin is reserved through `pins.lookup_pin` and becomes a
+`config_endstop` object on the accelerometer's MCU. No Klipper endstop
+object is created for it, so it has no trsync of its own.
+
+Before the first homing reference after a start, with the toolhead at rest,
+`check_wiring` proves that the pin is that output. It needs `POWER_CTL` to
+show the chip measuring, and otherwise waits for the next move. It clears
+`INT_ENABLE` and `INT_SOURCE` and reads the pin through `endstop_query_state`:
+low. It sets `THRESH_ACT` 1 and all three axes in `ACT_INACT_CTL`, so that
+gravity is activity, sends that to the configured output and reads the pin up
+to three times: high. It clears both again: low. A pin that fails one of
+these, or a check that cannot run, switches the feature off until restart;
+when the other output raises the pin instead, the message names it. Until
+the check has passed, `arm` leaves every move to the host.
+
+`home_start` programs the chip after the dispatch has started, with the
+toolhead at rest, through the driver's `set_reg` and `read_reg`. Each of
+those waits for the chip's answer, so a move that starts less than 0.1 s
+later is left to the host instead. The sequence:
+`INT_ENABLE` 0, `THRESH_ACT`, `ACT_INACT_CTL` with the one chip axis the
+detector reads and dc coupling, `INT_MAP`, a read of `INT_SOURCE` to clear an
+earlier event, `INT_ENABLE` with the activity bit, and a second read of
+`INT_SOURCE`. An activity bit in that read, or a write that fails, switches
+the feature off until restart; the home continues through the host.
+
+The chip compares the magnitude of its reading with `THRESH_ACT` in steps of
+62.5 mg, which are 16 chip counts. With `k` the size of the driver's scale of
+that column in detector units per chip count, the value is
+`floor((limit + |baseline|) / (16 k)) + 1`, for the configured limit: a
+reading of that many steps is more than `limit` away from the baseline. A
+value above 255 is not armed.
+
+`endstop_home` then makes the MCU look at the pin every 0.1 ms, with
+Klipper's four samples 15 us apart, from 2 ms after arm or 50 ms after the
+command is sent, whichever is later. It is sent on the plugin's stop queue
+without a request clock, so that it never waits in front of a stop request.
+The chip holds its output until `INT_SOURCE` is read, so no event is missed
+between two looks.
+
+`home_wait` reads `endstop_query_state`. A set pin means the chip fired, and
+`next_clock` minus the 0.1 ms is when the MCU first saw it; a time before the
+start of this move is the note of an earlier home and counts as not fired.
+The driver stamps a sample about one and a half sample periods before the
+chip makes it available, so the pin should be seen about 0.5 ms after the
+onset sample. After the move the pin check and `INT_ENABLE` are cleared.
+
+The record's `mcu_trigger` has `source: interrupt_pin` and
+`threshold_steps`; `value` stays empty, since the chip does not report the
+reading it fired on.
+
+`installer.py` sets the two options for the boards in its `INTERRUPT_BOARDS`
+table. A board is one whose `[adxl345]` section has exactly the chip select
+and SPI pins, or the bus, of the maker's sample configuration, all on one
+named MCU; a Cartographer in addition needs a `[cartographer]` or `[scanner]`
+section on that MCU. `plan_interrupt_pin` adds nothing when the plugin
+section already has `interrupt_pin`, `interrupt_output` or `mcu_trigger`, or
+a commented-out `interrupt_pin`, when `rate` is not 3200, or when the target
+pin appears anywhere else in the configuration or in a `[board_pins]` alias.
+It never raises: what it cannot read leaves the options out.
+
 ## Trigger position between samples
 
 `_onset` and `_inspect_vector` find the first sample whose reading is over
@@ -352,6 +421,35 @@ confirmation touch, where it is a trigger that came late or early.
 The record gets `lost_steps` with `difference_mm`, `period_mm` and `periods`
 (empty without a match). A match prints one console line and adds `N x 4 full
 steps off its start position` to the status line. The home is not changed.
+
+A re-home that verifies a G28 (a confirmation touch, or a `min_home_dist`
+re-home) directly follows the touch before it. Its `lost_steps` also has
+`previous_push_mm`, the `post_trigger_mm` of that touch, and `beyond_push`.
+Both are missing on any other home, and when that touch was not an impact or
+its push is unknown. A motor that is pushed against the stop slips once it is
+2 full steps behind and springs back a whole cycle, so a push explains a loss
+of up to itself plus 2 full steps of axis travel: half the sum of the 4-step
+distances over all motors of the axis, 0.4 mm on cartesian and CoreXY with a
+1.8° motor and a 20-tooth GT2 pulley. The travel also differs by how much
+later after contact one touch triggered than the other, a few milliseconds
+even with a good threshold. `beyond_push` is true when the difference
+
+- is more than `previous_push_mm` + those 2 full steps + a margin of 4 ms at
+  the homing speed, at least 0.1 mm,
+- is at most 3 mm + `previous_push_mm` (counted up to 1.5 mm); further off,
+  the touch before was elsewhere.
+
+It does not ask for a multiple of the period, and is `null` when the period or
+the speed is unknown. When true, the status line gets `... mm further than its
+start position said, more than the push before explains`. One such touch does
+not tell a push before either of the two triggers from a trigger away from the
+stop, so the console line of a match names both. When a G28 has at least two
+confirmation touches, all of them have `beyond_push` and
+`steady_before_trigger` true and their differences agree within 0.5 mm, the
+notice after extra touches and the `stop not confirmed` error say that steps
+were probably lost before the trigger. None of it changes which homes are
+accepted. See
+[steps lost before the trigger](../guide/troubleshooting.md#steps-lost-before-the-trigger).
 
 ## Calibration qualification and saving
 
@@ -475,9 +573,10 @@ session, runs on the normal threshold and adds one line to the history.
 A touch confirms when it is past the start of the move and its travel is
 within `-1.5 .. +1.5 mm + lost steps` of the distance its start lies behind
 the candidate, or of an earlier touch from the same start that stopped short
-and was past the start of its move too. Lost steps are bounded by the
+and was past the start of its move too. For lost steps the window allows the
 `post_trigger_mm` of the touch it is compared with (the candidate, or that
-earlier touch), at most 1.5 mm. "Past the start of the move" comes from
+earlier touch), at most 1.5 mm; the real loss can be larger, see
+[lost-step check](#lost-step-check). "Past the start of the move" comes from
 `steady_before_trigger` in the record: the commanded step rate 40 ms before
 the trigger sample was at least 95% of the rate at it, both taken over 10 ms
 of step history. Without step history the estimate `speed^2 / (2 *
