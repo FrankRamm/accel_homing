@@ -119,6 +119,11 @@ its configured or learned orientation and mapped detector remain active with tha
 value. Without a mapped model, manual thresholds retain the legacy configured
 channel behavior. RAW detection subtracts its fresh signed reference before
 the absolute value; homing direction controls commanded travel, not polarity.
+A manual value above the weakest impact its calibration measured
+(`weakest_impact_peak_g`) can miss the contact and
+[lose steps before it triggers](troubleshooting.md#steps-lost-before-the-trigger).
+Klipper then shows a warning at start, as long as the saved model still matches the sensor, geometry and filter and the axis does not home
+faster than it was calibrated. It is advice only; the value is used as set.
 The detector and mapping in use are part of the model/status context.
 Older XYZ-magnitude profiles require fresh per-axis calibration before ordinary
 homing, including when a manual threshold is present. Their qualification is
@@ -252,6 +257,9 @@ Details:
   start of the move either way.
 - Steps lost while a touch pushes into the stop make the next approach longer.
   The window allows for that push (`post_trigger_mm`, at most 1.5 mm more).
+  Steps lost before the trigger, after a contact too weak to reach the
+  threshold, are not part of `post_trigger_mm` and can be more; see
+  [steps lost before the trigger](troubleshooting.md#steps-lost-before-the-trigger).
 - Re-homes use the normal threshold, never the
   [cruise threshold](#cruise-threshold-dev). A cruise threshold that fired
   mid-travel is switched off for that axis until Klipper restarts.

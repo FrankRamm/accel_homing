@@ -1261,13 +1261,139 @@ class ConfirmHomeTests(unittest.TestCase):
 
     def test_notice_names_a_heading_of_the_troubleshooting_guide(self):
         import os
-        obj, kin, state = self.machine("x", {"x": [130.0, 55.0, 10.0]})
-        kin.home(state.homing)
-        heading = state.notices[0].split("see '")[1].split("'")[0]
+        import re
         guide = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                              "docs", "guide", "troubleshooting.md")
         with open(guide, encoding="utf-8") as handle:
-            self.assertIn("### " + heading, handle.read().splitlines())
+            lines = handle.read().splitlines()
+        obj, kin, state = self.machine("x", {"x": [130.0, 55.0, 10.0]})
+        kin.home(state.homing)
+        lost = self.replay([150.0, 12.0, 12.0, 11.6], [0.35] * 4)[1]
+        for notice, expected in ((state.notices[0], "A home triggers before the stop"),
+                                 (lost[0], "Steps lost before the trigger")):
+            heading = re.search(r"[Ss]ee '([^']+)'", notice).group(1)
+            self.assertEqual(heading, expected)
+            self.assertIn("### " + heading, lines)
+
+    def replay(self, travels, pushes, speed=50.0, steady=None, period=0.4):
+        """Homes of a CoreXY X (4 full steps of a motor: period, in mm) at homing_accel 1000.
+
+        Each touch goes through the real lost-step check, with the back-off it
+        started from and the push of the touch before it. Returns (error, notices
+        of the confirmation, touches, plugin object).
+        """
+        steady = steady or [True] * len(travels)
+        extras = [{"post_trigger_mm": push, "steady_before_trigger": flag}
+                  for push, flag in zip(pushes, steady)]
+        obj, kin, state = self.machine("x", {"x": travels}, extras={"x": extras}, speed=speed,
+                                       positive=True, options={"homing_accel": "1000"})
+        obj._lost_step_shifts = lambda axis: [period, period]
+        rails_end, before = obj._handle_rails_end, []
+
+        def handle_rails_end(homing, rails):
+            record = obj.last["x"]
+            if before:
+                record["believed_distance_to_stop_mm"] = 300.0 - obj.toolhead.moves[-1][0][0]
+                obj.start_previous_push = before[-1]["post_trigger_mm"]
+                record["lost_steps"] = obj._lost_step_check(
+                    types.SimpleNamespace(axis="x", pass_no=1, effective_speed=speed), record, record["travel_mm_exact"])
+            before.append(record)
+            rails_end(homing, rails)
+
+        obj._handle_rails_end = handle_rails_end
+        error = None
+        try:
+            kin.home(state.homing)
+        except CommandError as exc:
+            error = str(exc)
+        return (error, [n for n in state.notices if "than its position said" not in n],
+                state.homes["x"], obj)
+
+    LOST = (" mm further than its back-off, more than the push after a trigger can explain: steps were "
+            "probably lost while the motors pushed into the stop before the trigger. The threshold may "
+            "be above the first contact: calibrate the axis again, do not raise the threshold by hand. "
+            "See 'Steps lost before the trigger' in the troubleshooting guide")
+    FALSE_TRIGGER = ("accel_homing: X triggered away from the stop and was re-homed. Touches travelled %s "
+                     "mm; the last one repeated an earlier trigger from a known distance, so the stop is "
+                     "confirmed there. A trigger away from the stop means the threshold is too close to "
+                     "the vibration before contact: see 'A home triggers before the stop' in the "
+                     "troubleshooting guide")
+    NOT_CONFIRMED = ("accel_homing: X stop not confirmed: 6 touches travelled %s mm and none repeated an "
+                     "earlier trigger from the 10.0 mm confirmation distance within 1.5 mm at steady "
+                     "speed. ")
+    CAUSES = ("Either the trigger keeps firing away from the stop (threshold too close to the vibration "
+              "before contact), or steps are lost against the stop (lower homing_speed), or the touches "
+              "still accelerated at the stop (raise confirm_dist). Homing stopped")
+
+    def test_steps_lost_before_the_trigger_on_every_touch_are_named(self):
+        # Three G28 of one report at 50 mm/s: X lost 1.6 to 2.0 mm on every touch with
+        # 0.2 to 0.4 mm pushed after the trigger. Its log has the pushes of the third.
+        for travels, low, high in (([7.0, 19.0, 12.0, 12.0, 11.6], "1.60", "2.00"),
+                                   ([6.6, 18.6, 12.0, 11.6], "1.60", "2.00")):
+            with self.subTest(travels=travels):
+                error, notices, touches, obj = self.replay(travels, [0.35] * len(travels))
+                self.assertIsNone(error)
+                self.assertEqual(touches, len(travels))
+                self.assertIs(obj.last["x"]["stop_confirmed"], True)
+                self.assertEqual(notices, [
+                    "accel_homing: X needed %d touches to confirm the stop. Touches travelled %s mm; the "
+                    "last one repeated an earlier trigger from a known distance, so the stop is confirmed "
+                    "there. Each touch after the first ran %s to %s%s"
+                    % (touches, "/".join("%.2f" % t for t in travels), low, high, self.LOST)])
+        error, notices, touches, obj = self.replay([6.594, 18.6, 12.0, 12.0, 12.0, 12.0],
+                                                   [0.294, 0.356, 0.363, 0.375, 0.344, 0.294])
+        self.assertEqual((notices, touches), ([], 6))
+        self.assertEqual(error, self.NOT_CONFIRMED % "6.59/18.60/12.00/12.00/12.00/12.00"
+                         + "Each touch after the first ran 2.00 to 2.01" + self.LOST + ". Homing stopped")
+        self.assertNotIn("stop_confirmed", obj.last["x"])
+
+    def test_agreeing_touches_need_no_step_grid(self):
+        # A 0.9 degree motor (0.2 mm period, under the limit of the grid check), and
+        # losses between two multiples of 0.4 mm. Up to 0.5 mm apart they agree.
+        for travels, period, low, high in (([6.6, 18.6, 12.0, 11.6], 0.2, "1.60", "2.00"),
+                                           ([150.0, 12.2, 11.7], 0.4, "1.70", "2.20")):
+            with self.subTest(travels=travels):
+                error, notices, touches, _obj = self.replay(travels, [0.35] * len(travels),
+                                                            period=period)
+                self.assertEqual((error, touches, len(notices)), (None, len(travels), 1))
+                self.assertTrue(notices[0].endswith("Each touch after the first ran %s to %s%s"
+                                                    % (low, high, self.LOST)), notices[0])
+        travels = [150.0, 12.21, 11.7]
+        _error, notices, _touches, _obj = self.replay(travels, [0.35] * 3)
+        self.assertEqual(notices, [self.FALSE_TRIGGER % "150.00/12.21/11.70"])
+
+    def test_one_confirmation_touch_beyond_the_push_changes_nothing(self):
+        # The same axis at 30 mm/s and once at 50 mm/s: confirmed by the second touch.
+        for travels, pushes, speed in (([5.8, 16.6], [0.137, 0.113], 30.0),
+                                       ([151.825, 12.0], [0.631, 0.394], 50.0)):
+            with self.subTest(travels=travels):
+                error, notices, touches, obj = self.replay(travels, pushes, speed)
+                self.assertEqual((error, notices, touches), (None, [], 2))
+                self.assertIs(obj.last["x"]["stop_confirmed"], True)
+                self.assertIs(obj.last["x"]["lost_steps"]["beyond_push"], True)
+
+    def test_other_touches_keep_the_general_messages(self):
+        push = [0.35] * 6
+        for travels, steady in (
+                ([149.9, 1.71, 1.72, 1.73, 1.73, 1.72], [True] + [False] * 5),   # start of the move
+                ([150.0, 40.0, 41.0, 42.0, 43.0, 44.0], None),                   # random places
+                ([150.0, 12.0, 12.0, 12.0, 12.0, 12.0], [True] + [False] * 5),   # still accelerating
+                ([150.0, 12.0, 12.0, 12.0, 12.0, 12.0], [True] * 5 + [None]),    # no step history
+                ([150.0, 12.0, 12.8, 12.0, 12.8, 12.0], None)):                  # they disagree
+            with self.subTest(travels=travels, steady=steady):
+                error, notices, touches, _obj = self.replay(travels, push, steady=steady)
+                self.assertEqual((notices, touches), ([], 6))
+                self.assertEqual(error, self.NOT_CONFIRMED % "/".join("%.2f" % t for t in travels)
+                                 + self.CAUSES)
+        for travels, pushes in (([150.0, 12.0, 10.0], push),            # only one ran long
+                                ([150.0, 12.8, 11.6], push),            # they disagree
+                                ([150.0, 12.0, 12.0], [0.35, 1.7, 0.35]),   # the push explains one
+                                ([150.0, 12.0, 11.6], [None, 0.35, 0.35]),  # unknown push
+                                ([130.0, 55.0, 10.0], push)):           # a real false trigger
+            with self.subTest(travels=travels, pushes=pushes):
+                error, notices, touches, _obj = self.replay(travels, pushes)
+                self.assertEqual((error, touches), (None, 3))
+                self.assertEqual(notices, [self.FALSE_TRIGGER % "/".join("%.2f" % t for t in travels)])
 
     def test_cancel_or_shutdown_during_the_confirmation_is_reported(self):
         for cancel in ("motor_off", "shutdown"):

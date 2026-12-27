@@ -474,7 +474,7 @@ prints `read up to ... g before contact, so the saved threshold is ... g`.
 
 If that reading still reaches 80% of the threshold being saved, the console
 prints `calibration margin warning` with both numbers and which one is larger.
-The threshold could then not be raised far enough, and the last sentence of the
+The threshold could then not be raised far enough, and the end of the
 warning says why: the impacts are too weak relative to the vibration (the saved
 threshold stays at or below 80% of the weakest impact), or the sensor-range
 ceiling was reached. Ordinary homes of that axis can trigger early.
@@ -484,8 +484,38 @@ usually the motor full-step tone, `homing_speed / rotation_distance *
 full_steps_per_rotation` (for example 350 Hz at 70 mm/s with
 `rotation_distance: 40` and 200 full steps); the warning gives that frequency
 from the rail's stepper config. Try a different `homing_speed` or the
-[notch filter](../advanced/notch.md), then calibrate again. The numbers are
-saved in the model metadata as `pre_contact_margin`.
+[notch filter](../advanced/notch.md), then calibrate again. When the start-up
+jolt is larger but the steady-travel reading alone also reaches 80%, the warning
+gives both remedies. The numbers are saved in the model metadata as
+`pre_contact_margin`.
+
+When the weakest impact is the limit, the warning also says if the ten checks
+fall into two groups: weak impacts (up to twice the weakest one) and much
+stronger ones (at least four times it), with at least two of each and none
+between. For example, five checks peak at 1.8 to 2.0 g and five at 16 g, all
+within 2 mm of travel. False triggers would rarely all land that close to the
+stop, so the weak hits are most likely the real contact. The strong ones can be
+the motor slipping after a contact that stayed below the threshold. Such an
+unnoticed contact also raises the readings before contact of that home. The
+extra text changes nothing that is saved. It replaces the console notice about
+travel beyond the midpoint-to-stop distance, which advises a lower
+`homing_speed`.
+
+Do not answer this by raising `x_threshold` or `y_threshold` by hand. The weak
+contact then never triggers: the motor pushes on into the stop and
+[loses steps](troubleshooting.md#steps-lost-before-the-trigger)
+until the slip itself triggers. Instead:
+
+1. Switch the motors off and move the axis by hand over the last millimetres.
+   Find what it touches first. If that is not the stop but, for example, a
+   cable or a cover, clear it.
+2. If `homing_speed` is below 50 mm/s, raise it to 50 mm/s. The contact gets
+   weaker with a lower speed.
+3. If the start-up jolt is the larger reading, lower `homing_accel`.
+4. Calibrate the axis again.
+5. If the same warning returns, raise `homing_speed` further, for example to
+   70 mm/s, or use the [notch filter](../advanced/notch.md), then calibrate
+   again. A harder contact is easier to tell from the vibration.
 
 ### Saving and ordinary homing
 

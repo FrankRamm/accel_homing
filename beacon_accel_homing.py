@@ -76,6 +76,9 @@ LOST_STEP_MIN_MM = 0.2         # mm a home is off its believed distance before l
 LOST_STEP_GRID = 0.2           # share of 4 full steps that distance may be off a multiple of them
 LOST_STEP_MIN_PERIOD = 0.3     # mm; a finer step grid is matched by chance too often
 LOST_STEP_MAX_PERIODS = 3      # periods; beyond that the match says nothing
+LOST_STEP_PUSH_MARGIN = 0.1    # mm of scatter allowed before a loss counts as more than a push explains
+LOST_STEP_PUSH_TIME = 0.004    # s of travel allowed instead when more: a good trigger comes after contact
+LOST_STEP_AGREE_MM = 0.5       # mm within which touches that each lost steps ran equally long
 CRUISE_SETTLE = 0.25       # s after the acceleration ramp before a cruise threshold applies
 CRUISE_PEAK_EXCLUSION = 0.020  # s before the trigger batch left out of the cruise peak
 CRUISE_PEAK_QUEUE = 64     # batches held back from the cruise peak; older ones are counted early
@@ -270,6 +273,49 @@ def lost_step_periods(difference, period):
     return periods
 
 
+def lost_beyond_push(difference, half, push, speed):
+    """Whether a touch ran further than the push after the previous trigger explains.
+
+    A motor pushed against the stop slips once it is 2 full steps behind
+    (half: that much travel of the axis) and springs back a whole cycle. A push
+    of p mm therefore explains a loss of at most p + half. Even a good trigger
+    comes a few ms after contact, hence the margin that grows with the speed.
+    Further off than _confirm_home allows a candidate, the previous trigger was
+    elsewhere. None when the push, the speed or the geometry is not known.
+    """
+    if (not all(type(value) in (int, float) and math.isfinite(value)
+                for value in (difference, half, push, speed))
+            or half <= 0.0 or push < 0.0 or speed <= 0.0):
+        return None
+    margin = max(LOST_STEP_PUSH_MARGIN, LOST_STEP_PUSH_TIME * speed)
+    return (push + half + margin < difference
+            <= 2.0 * SECOND_TOUCH_TOLERANCE + min(push, SECOND_TOUCH_TOLERANCE))
+
+
+def lost_before_trigger(records):
+    """The cause to name when every confirmation touch lost more than a push explains, or None.
+
+    One such touch can also be a single early or late trigger. Two or more in a
+    row that ran long by about the same distance, each at steady speed, are most
+    likely steps lost on every touch.
+    """
+    if len(records) < 2:
+        return None
+    lost = [record.get("lost_steps") or {} for record in records]
+    if not all(item.get("beyond_push") is True and record.get("steady_before_trigger") is True
+               for item, record in zip(lost, records)):
+        return None
+    differences = [item["difference_mm"] for item in lost]
+    low, high = min(differences), max(differences)
+    if high - low > LOST_STEP_AGREE_MM + 1e-9:
+        return None
+    return ("Each touch after the first ran %.2f to %.2f mm further than its back-off, more than the "
+            "push after a trigger can explain: steps were probably lost while the motors pushed into "
+            "the stop before the trigger. The threshold may be above the first contact: calibrate "
+            "the axis again, do not raise the threshold by hand. See 'Steps lost before the trigger' "
+            "in the troubleshooting guide" % (low, high))
+
+
 def axis_values(data, index):
     """Raw samples of one sensor axis of a Beacon batch, without a Python loop."""
     if isinstance(data, tuple):
@@ -389,7 +435,8 @@ def describe(r):
                    " (range reached; true peak may be higher)" if r.get("amplitude_limited") else "")
     post = r.get("post_trigger_mm")
     request = r.get("stop_request_after_onset_ms")
-    return ("%s pass %d: %s, onset %s g, peak %s g%s, noise +%.1f/-%.1f g, travel %s mm%s%s%s%s%s%s%s%s%s%s"
+    lost = r.get("lost_steps") or {}
+    return ("%s pass %d: %s, onset %s g, peak %s g%s, noise +%.1f/-%.1f g, travel %s mm%s%s%s%s%s%s%s%s%s%s%s"
             % (r["axis"].upper(), r["pass"], r["result"], r["onset_g"], r["impact_peak_g"],
                uncertainty,
                r["noise_pos_g"], r["noise_neg_g"], r.get("travel_mm"),
@@ -401,8 +448,11 @@ def describe(r):
                ", MCU stop" if (r.get("mcu_trigger") or {}).get("first") == "mcu" else "",
                "" if (r.get("push_limit") or {}).get("min_headroom_ms") is None else
                ", push limit headroom %.1f ms" % r["push_limit"]["min_headroom_ms"],
-               "" if not (r.get("lost_steps") or {}).get("periods") else
-               ", %d x 4 full steps off its start position" % r["lost_steps"]["periods"],
+               "" if not lost.get("periods") else
+               ", %d x 4 full steps off its start position" % lost["periods"],
+               "" if lost.get("beyond_push") is not True else
+               ", %.2f mm further than its start position said, more than the push before explains"
+               % lost["difference_mm"],
                ", origin kept" if r.get("kept_origin") else "",
                ", stop confirmed by a second touch" if r.get("stop_confirmed") else ""))
 
@@ -862,7 +912,7 @@ class BeaconAccelHoming:
         self.last_batch = None
         self.last_activity = 0.0
         self.homed_before = self.last_pass = self.first_pass = None
-        self.start_homed = self.start_believed_distance = None
+        self.start_homed = self.start_believed_distance = self.start_previous_push = None
         self.last = {}
         self.history = collections.deque(maxlen=20)
         self.capture_batches = None
@@ -1290,7 +1340,10 @@ class BeaconAccelHoming:
     def _lost_step_allowance(record):
         """Steps lost while a touch pushed into the stop lengthen the next approach.
 
-        They cannot exceed that push, which the record has as post_trigger_mm.
+        The window allows for that push, which the record has as post_trigger_mm.
+        The loss itself can be larger: a slipping motor springs back up to 2 full
+        steps further, and it may have pushed before the trigger too, see
+        lost_beyond_push.
         """
         push = record.get("post_trigger_mm")
         if type(push) not in (int, float) or not math.isfinite(push) or push <= 0.0:
@@ -1432,6 +1485,7 @@ class BeaconAccelHoming:
         # candidate, as (its distance from the start in use, record, how many
         # short touches were remembered before it).
         false_trigger, late, unplaced = False, False, None
+        touches = []    # records of the confirmation touches, only for the messages
 
         def listed():
             return "/".join("?" if t is None else "%.2f" % t for t in travels)
@@ -1442,14 +1496,16 @@ class BeaconAccelHoming:
 
         while True:
             if len(travels) > MAX_CONFIRM_REHOMES:
+                cause = lost_before_trigger(touches) or (
+                    "Either the trigger keeps firing away from the stop "
+                    "(threshold too close to the vibration before contact), or steps are lost "
+                    "against the stop (lower homing_speed), or the touches still accelerated at "
+                    "the stop (raise confirm_dist)")
                 raise self.printer.command_error(
                     "accel_homing: %s stop not confirmed: %d touches travelled %s mm and none "
                     "repeated an earlier trigger from the %.1f mm confirmation distance within "
-                    "%.1f mm at steady speed. Either the trigger keeps firing away from the stop "
-                    "(threshold too close to the vibration before contact), or steps are lost "
-                    "against the stop (lower homing_speed), or the touches still accelerated at "
-                    "the stop (raise confirm_dist). Homing stopped"
-                    % (axis.upper(), len(travels), listed(), distance, SECOND_TOUCH_TOLERANCE))
+                    "%.1f mm at steady speed. %s. Homing stopped"
+                    % (axis.upper(), len(travels), listed(), distance, SECOND_TOUCH_TOLERANCE, cause))
             if not current():
                 raise interrupted()
             logging.info("accel_homing: %s backing off %.2f mm for confirmation touch %d of at "
@@ -1462,6 +1518,7 @@ class BeaconAccelHoming:
                                              settle=True)
             travel = first_travel.get(axis, record.get("travel_mm_exact"))
             travels.append(travel)
+            touches.append(record)
             past = travel is not None and self._past_start_of_move(record, travel, zone)
             again = travel is not None and within(travel, expected, candidate)  # the candidate
             repeat = travel is not None and any(  # an earlier touch from this start, also past it
@@ -1537,7 +1594,13 @@ class BeaconAccelHoming:
         record["stop_confirmed"] = True
         record["confirm_dist_mm"] = distance
         record["confirm_travels_mm"] = tuple(None if t is None else round(t, 3) for t in travels)
-        if false_trigger:
+        cause = lost_before_trigger(touches) if false_trigger else None
+        if cause:
+            self._notice("accel_homing: %s needed %d touches to confirm the stop. Touches travelled "
+                         "%s mm; the last one repeated an earlier trigger from a known distance, so "
+                         "the stop is confirmed there. %s"
+                         % (axis.upper(), len(travels), listed(), cause))
+        elif false_trigger:
             self._notice("accel_homing: %s triggered away from the stop and was re-homed. Touches "
                          "travelled %s mm; the last one repeated an earlier trigger from a known "
                          "distance, so the stop is confirmed there. A trigger away from the stop "
@@ -1568,12 +1631,11 @@ class BeaconAccelHoming:
                         axis.upper(), axis.upper(), axis))
 
     def _notice(self, message):
-        """Console line that must never fail a home."""
-        logging.info(message)
+        """Console line that must never fail a home. respond_info writes it to the log as well."""
         try:
             self.printer.lookup_object("gcode").respond_info(message)
         except Exception:
-            logging.exception("accel_homing: could not report a homing notice")
+            logging.exception("accel_homing: could not report a homing notice: %s", message)
 
     def _check_back_off_range(self, axis, target, low, high):
         # Kalico's retract fails a target outside the rail limits; never clamp.
@@ -1899,6 +1961,10 @@ class BeaconAccelHoming:
         # Klipper applies the forced start position only after this event.
         axis, rail = list(axes.items())[0]
         self.start_homed, self.start_believed_distance = self._homed(axis), None
+        # self.last still has the touch before this one until this one ends.
+        before = self.last.get(axis) or {}
+        self.start_previous_push = (before.get("post_trigger_mm")
+                                    if before.get("result") == "impact" else None)
         if self.start_homed and hasattr(self.toolhead, "get_position"):
             info = rail.get_homing_info()
             position = self.toolhead.get_position()[AXES[axis]]
@@ -2493,8 +2559,8 @@ class BeaconAccelHoming:
                     % (attempt.axis.upper(), travel,
                        min(dists) if travel < min(dists) else max(dists)))
 
-    def _lost_step_period(self, axis):
-        """Travel of this axis when one of its motors is off by 4 full steps, or None."""
+    def _lost_step_shifts(self, axis):
+        """Travel of this axis when each of its motors in turn is off by 4 full steps."""
         try:
             kin = self.toolhead.get_kinematics()
             settings = self.printer.lookup_object("configfile").get_status(
@@ -2510,16 +2576,22 @@ class BeaconAccelHoming:
                 shift = abs(kin.calc_position(moved)[AXES[axis]] - origin)
                 if math.isfinite(shift) and shift > 1e-9:
                     shifts.append(shift)
-            return min(shifts) if shifts else None
+            return shifts
         except Exception:
-            return None
+            return []
+
+    def _lost_step_period(self, axis):
+        """Travel of this axis when one of its motors is off by 4 full steps, or None."""
+        return min(self._lost_step_shifts(axis), default=None)
 
     def _lost_step_check(self, attempt, record, travel):
         """Compare a home that began at a known position with the motors' step grid.
 
         A motor that loses steps ends up whole electrical cycles away, 4 full
         steps each. A home whose travel differs from the distance its start
-        position gave by one to three of them says so on the console.
+        position gave by one to three of them says so on the console. After a
+        confirmation touch the push of the touch before it is known, and a loss
+        beyond what that explains is marked, see lost_beyond_push.
         Diagnostic only: nothing about the home changes.
         """
         believed = record.get("believed_distance_to_stop_mm")
@@ -2531,23 +2603,38 @@ class BeaconAccelHoming:
         period = self._lost_step_period(attempt.axis)
         periods = lost_step_periods(difference, period)
         context = self.ordinary_home
-        if periods is not None and difference < 0.0 and context is not None and context.get("verifying"):
+        verifying = context is not None and bool(context.get("verifying"))
+        if periods is not None and difference < 0.0 and verifying:
             # A touch that stops short of the one before it is a trigger that
             # came late or early; the confirmation judges that.
             periods = None
         result = {"difference_mm": round(difference, 3),
                   "period_mm": None if period is None else round(period, 4), "periods": periods}
+        push, beyond = self.start_previous_push, None
+        if verifying and type(push) in (int, float) and math.isfinite(push):
+            # 2 full steps of every motor that moves the axis; the shifts are for 4 of one.
+            half = 0.5 * sum(self._lost_step_shifts(attempt.axis))
+            beyond = lost_beyond_push(difference, half, push, attempt.effective_speed)
+            result.update(previous_push_mm=push, beyond_push=beyond)
         if periods is not None:
+            if beyond:
+                # One touch does not tell which of the two triggers was off, or why.
+                cause = ("more than the %.2f mm push after the trigger of the touch before explains."
+                         " Either the motors pushed into the stop, and lost steps, before one of these"
+                         " two touches triggered, or one of them triggered away from the stop. This"
+                         " home is taken from its own trigger. If it repeats on every home, see 'Steps"
+                         " lost before the trigger'" % push)
+            else:
+                cause = ("steps were probably lost since that position was set%s. This home is taken"
+                         " from its own trigger. See 'The axis loses position or skips steps after"
+                         " homing'" % (", most likely while the home before pushed into the stop"
+                                       if difference > 0.0 else ""))
             self._notice(
                 "accel_homing: %s travelled %.2f mm %s to the stop than its position said (%.2f mm"
-                " instead of %.2f mm). %d x 4 full steps of a motor is %.2f mm on this axis: steps"
-                " were probably lost since that position was set%s. This home is taken from its own"
-                " trigger. See 'The axis loses position or skips steps after homing' in the"
+                " instead of %.2f mm). %d x 4 full steps of a motor is %.2f mm on this axis: %s in the"
                 " troubleshooting guide"
                 % (attempt.axis.upper(), abs(difference), "further" if difference > 0.0 else "less",
-                   abs(travel), believed, periods, periods * period,
-                   ", most likely while the home before pushed into the stop"
-                   if difference > 0.0 else ""))
+                   abs(travel), believed, periods, periods * period, cause))
         return result
 
     def _travel(self, positions, axis, halt=False):
